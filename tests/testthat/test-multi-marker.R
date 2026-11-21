@@ -61,8 +61,6 @@ test_that("two markers fit, with per-marker names, a 4 x 4 correlation and one r
   expect_true(all(s[c("alpha_y1", "alpha_y2"), "Group"] == "Association"))
   expect_output(suppressWarnings(print(fit)), "alpha_y2")
   expect_true(all(c("b0_mean", "b3_mean") %in% names(ranef(fit))))
-  expect_error(predict(fit, sim$data_long[sim$data_long$id == 1, ]),
-               "not yet available")
   ci <- confint(fit)
   expect_true(all(is.finite(ci[c("alpha_y1", "beta_y2_1"), ])))
 })
@@ -196,4 +194,52 @@ test_that("two markers: recovery of beta, sigma_e, alpha and the cross-marker co
   within("rho_0_2", tr$corr[1, 3])   # y1 intercept with y2 intercept
   within("rho_1_3", tr$corr[2, 4])   # y1 slope with y2 slope
   expect_lt(max(unlist(fit$diagnostics$rhat), na.rm = TRUE), 1.1)
+})
+
+test_that("predict() with several markers: trajectories and survival match a direct computation", {
+  skip_if_no_backend()
+  sim <- simulate_joint_data_2m(n = 80, seed = 8)
+  fit <- mm_fit(sim, control = mm_ctrl(num_warmup = 20, num_samples = 20))
+  ps <- fit$posterior_samples
+  v <- function(nm) as.numeric(unlist(ps[[nm]]))
+  i <- 3L; id <- fit$model_info$subj_ids[i]
+  age_i <- sim$data_long$age[sim$data_long$id == id][1]
+  bi <- jmjax:::.jmjax_b_draws(ps, i, 4L)
+  tt <- c(0, 0.7, 1.9)
+
+  # trajectories, per draw
+  pr <- predict(fit, newdata = sim$data_long[sim$data_long$id == id, ],
+                times = tt, return_draws = TRUE)
+  expect_identical(sort(unique(pr$marker)), c("y1", "y2"))
+  D1 <- attr(pr, "draws")[[paste0(id, ":y1")]]
+  D2 <- attr(pr, "draws")[[paste0(id, ":y2")]]
+  m1 <- outer(v("beta_y1_0") + bi[, 1], rep(1, 3)) + outer(v("beta_y1_1") + bi[, 2], tt) +
+    outer(v("beta_y1_2") * age_i, rep(1, 3))
+  m2 <- outer(v("beta_y2_0") + bi[, 3], rep(1, 3)) + outer(v("beta_y2_1") + bi[, 4], tt)
+  expect_equal(unname(D1), unname(m1), tolerance = 1e-10)
+  expect_equal(unname(D2), unname(m2), tolerance = 1e-10)
+  expect_equal(pr$estimate[pr$marker == "y2"], colMeans(m2), tolerance = 1e-10)
+  expect_identical(unique(predict(fit, times = 1, markers = "y2")$marker), "y2")
+
+  # survival from t0 to u for the first draw, against stats::integrate()
+  t0 <- 0.5; u <- 2.5
+  pe <- predict(fit, newdata = sim$data_long[sim$data_long$id == id, ],
+                process = "event", t_from = t0, times = c(1.5, u), return_draws = TRUE)
+  De <- attr(pe, "draws")[[as.character(id)]]
+  W <- sapply(grep("^W[0-9]+$", names(ps), value = TRUE)[
+    order(as.integer(sub("W", "", grep("^W[0-9]+$", names(ps), value = TRUE))))], v)
+  h <- function(s) {
+    m1s <- v("beta_y1_0")[1] + bi[1, 1] + (v("beta_y1_1")[1] + bi[1, 2]) * s + v("beta_y1_2")[1] * age_i
+    m2s <- v("beta_y2_0")[1] + bi[1, 3] + (v("beta_y2_1")[1] + bi[1, 4]) * s
+    exp(as.numeric(fit$spline_info$basis(s) %*% W[1, ]) +
+          v("alpha_y1")[1] * m1s + v("alpha_y2")[1] * m2s)
+  }
+  H <- stats::integrate(h, t0, u, rel.tol = 1e-10)$value
+  expect_equal(De[1, 2], exp(-H), tolerance = 1e-7)
+  expect_true(all(diff(pe$estimate) <= 0))
+
+  # what is not supported says so
+  f2 <- mm_fit(sim, control = mm_ctrl(num_warmup = 5, num_samples = 5, return_b_draws = FALSE))
+  expect_error(predict(f2, times = 1), "return_b_draws")
+  expect_error(predict(fit, times = 1, markers = "nope"), "unknown marker")
 })

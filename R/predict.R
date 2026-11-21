@@ -89,11 +89,25 @@
 #' @param level Coverage of the posterior intervals.
 #' @param return_draws If \code{TRUE}, the per-draw values are attached as
 #'   attribute \code{"draws"}: a list, one \code{[n_draws x n_times]}
-#'   matrix per subject.
+#'   matrix per subject (per subject and marker, named \code{"id:marker"},
+#'   for the trajectories of a fit with several markers).
+#' @param markers For a fit with several markers and \code{process =
+#'   "longitudinal"}: which markers' trajectories to predict (names as in
+#'   \code{long_formula}). Default: all.
 #' @param ... Unused.
 #' @return A data frame with columns \code{id}, \code{time},
 #'   \code{estimate}, \code{lower}, \code{upper} (and \code{t_from} for
-#'   \code{"event"}), one row per subject and time.
+#'   \code{"event"}), one row per subject and time; with several markers,
+#'   trajectories also have a \code{marker} column (one row per subject,
+#'   marker and time).
+#'
+#' @section Several markers:
+#' For a fit with several longitudinal markers the same scope applies:
+#' trajectories of each marker, \eqn{m_{ik}^{(s)}(t)}, and survival with
+#' the hazard \eqn{h_0^{(s)}(t)\exp(w_i'\gamma^{(s)} + \sum_k
+#' \alpha_k^{(s)} m_{ik}^{(s)}(t))}, from the joint posterior draws of all
+#' markers' random effects. Event predictions need the value association
+#' for every marker.
 #' @examplesIf jmjax_available() && requireNamespace("JM", quietly = TRUE)
 #' \donttest{
 #' data("pbc2", "pbc2.id", package = "JM")
@@ -116,11 +130,11 @@
 predict.jmjax <- function(object, newdata = NULL,
                           process = c("longitudinal", "event"),
                           times = NULL, t_from = NULL, level = 0.95,
-                          return_draws = FALSE, ...) {
+                          return_draws = FALSE, markers = NULL, ...) {
   process <- match.arg(process)
   if (isTRUE(object$model_info$multi)) {
-    stop("predict() is not yet available for fits with several longitudinal ",
-         "markers.", call. = FALSE)
+    return(.jmjax_predict_multi(object, newdata, process, times, t_from, level,
+                                return_draws, markers))
   }
   if (!.jmjax_is_mcmc(object)) {
     stop("predict() currently supports Bayesian fits (jm_bayes(); the MCMC ",

@@ -12,6 +12,7 @@
   t_from = NULL,
   level = 0.95,
   return_draws = FALSE,
+  markers = NULL,
   ...
 )
 }
@@ -43,14 +44,21 @@ subject's follow-up time in the fit.}
 
 \item{return_draws}{If \code{TRUE}, the per-draw values are attached as
 attribute \code{"draws"}: a list, one \code{[n_draws x n_times]}
-matrix per subject.}
+matrix per subject (per subject and marker, named \code{"id:marker"},
+for the trajectories of a fit with several markers).}
+
+\item{markers}{For a fit with several markers and \code{process =
+"longitudinal"}: which markers' trajectories to predict (names as in
+\code{long_formula}). Default: all.}
 
 \item{...}{Unused.}
 }
 \value{
 A data frame with columns \code{id}, \code{time},
   \code{estimate}, \code{lower}, \code{upper} (and \code{t_from} for
-  \code{"event"}), one row per subject and time.
+  \code{"event"}), one row per subject and time; with several markers,
+  trajectories also have a \code{marker} column (one row per subject,
+  marker and time).
 }
 \description{
 Subject-specific predictions for subjects in the fitted data, from the
@@ -79,6 +87,16 @@ default \code{value} association. Maximum-likelihood fits, the
 \code{delta}/\code{area}/\code{area_avg} associations and new subjects
 stop with an error saying so.
 }
+\section{Several markers}{
+
+For a fit with several longitudinal markers the same scope applies:
+trajectories of each marker, \eqn{m_{ik}^{(s)}(t)}, and survival with
+the hazard \eqn{h_0^{(s)}(t)\exp(w_i'\gamma^{(s)} + \sum_k
+\alpha_k^{(s)} m_{ik}^{(s)}(t))}, from the joint posterior draws of all
+markers' random effects. Event predictions need the value association
+for every marker.
+}
+
 \examples{
 \dontshow{if (jmjax_available() && requireNamespace("JM", quietly = TRUE)) withAutoprint(\{ # examplesIf}
 \donttest{
