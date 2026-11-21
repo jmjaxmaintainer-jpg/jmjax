@@ -101,7 +101,8 @@ jmjax_setup <- function(recreate = FALSE, num_devices = parallel::detectCores(),
         "scipy==1.13.0",
         "jax==0.4.30",
         "jaxlib==0.4.30",
-        "numpyro==0.15.0"
+        "numpyro==0.15.0",
+        .jmjax_ode_pins
       )
     )
   }
@@ -338,4 +339,21 @@ jmjax_available <- function() {
 .backend_precision <- function() {
   .get_backend()   # populates .jmjax_env$precision as a side effect
   .jmjax_env$precision %||% NA_character_
+}
+
+# ODE solver for nonlinear/ODE markers (jmjax >= 0.6.0): the diffrax stack
+# pip resolves alongside jax 0.4.30 (it backtracks from diffrax 0.6.2 to
+# 0.6.1); checked on macOS arm64, Python 3.9. Installed into new environments by
+# jmjax_setup(); an environment made by an older jmjax gets them on demand
+# from .jmjax_require_ode(), only when an ODE marker is fitted.
+.jmjax_ode_pins <- c("diffrax==0.6.1", "equinox==0.11.10", "lineax==0.0.7",
+                     "optimistix==0.0.10", "jaxtyping==0.2.36", "typeguard==2.13.3")
+
+.jmjax_require_ode <- function() {
+  if (reticulate::py_module_available("diffrax")) return(invisible(TRUE))
+  stop("ODE markers need the Python package 'diffrax', which this Python ",
+       "environment lacks. Install the pinned versions with\n",
+       "  reticulate::virtualenv_install(\"", JMJAX_VENV_NAME, "\", c(\"",
+       paste(.jmjax_ode_pins, collapse = "\", \""), "\"))\n",
+       "and restart R.", call. = FALSE)
 }

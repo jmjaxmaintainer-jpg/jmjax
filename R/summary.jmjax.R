@@ -82,7 +82,8 @@ print.jmjax <- function(x, ...) {
 .jmjax_param_group <- function(nm) {
   if (grepl("^beta_[0-9]+$", nm) || identical(nm, "sigma_e")) return("Longitudinal")
   # several markers: beta_<marker>_<j>, sigma_e_<marker>, alpha_<marker>[_<form>]
-  if (grepl("^beta_.+_[0-9]+$", nm) || grepl("^sigma_e_.+$", nm)) return("Longitudinal")
+  if (grepl("^beta_.+_[0-9]+$", nm) || grepl("^sigma_e_.+$", nm) ||
+      grepl("^sigma_p_.+$", nm)) return("Longitudinal")
   if (nm %in% .jmjax_assoc_candidates || grepl("^alpha_.+$", nm)) return("Association")
   if (grepl("^gamma_[0-9]+$", nm)) return("Survival (baseline covariates)")
   if (grepl("^W[0-9]+$", nm) || nm %in% c("tau_w", "log_lambda0", "shape")) {

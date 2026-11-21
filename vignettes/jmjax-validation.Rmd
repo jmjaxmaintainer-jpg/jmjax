@@ -321,8 +321,9 @@ one L could mismatch as L moves. Arm C samples `W = U L'` instead, which
 makes that direction free of L. It is exact (the log density differs from
 the unrotated one by exactly the Jacobian `-k log|det L|`, checked to
 1e-10 in the tests), but it made no consistent difference: C/R is
-1.09-1.17 on `pbc2` at q = 4, 0.96-0.99 at q = 6, and 0.93-1.05 in the
-simulations, with every interquartile range but one containing 1. `D` is
+1.09-1.17 on `pbc2` at q = 4 (where the interquartile ranges for `beta`
+and `D` lie just above 1), 0.96-0.99 at q = 6, and 0.93-1.05 in the
+simulations, where every interquartile range contains 1. `D` is
 the slowest block in every arm and barely moves between A, R and C, so its
 mixing is limited by something other than the fixed-effects ridge.
 `center_absorbable` stays an experimental option, off by default.

@@ -1,0 +1,279 @@
+# ==============================================================================
+# Nonlinear and ODE markers (jmjax 0.6.0; Milestone 2).
+# ==============================================================================
+
+test_that("parameter-level absorbable directions: the theory note's checks (numpy/scipy)", {
+  skip_if_no_backend()
+  jmjax:::.get_backend()
+  script <- normalizePath(testthat::test_path("python", "check_parameter_level.py"))
+  out <- suppressWarnings(system2(
+    reticulate::py_exe(),
+    c(shQuote(script), shQuote(system.file("python", package = "jmjax"))),
+    stdout = TRUE, stderr = TRUE))
+  status <- attr(out, "status")
+  if (is.null(status)) status <- 0L
+  out <- paste(out, collapse = "\n")
+  expect_identical(as.integer(status), 0L, info = out)
+  expect_match(out, "ALL PASS", fixed = TRUE)
+})
+
+nl_ctrl <- function(...) {
+  utils::modifyList(list(num_warmup = 40, num_samples = 40, num_chains = 1,
+                         progress_bar = FALSE, seed = 3), list(...))
+}
+sf_fit <- function(sim, ...) {
+  jm_bayes(nl_marker(sld ~ sf, params = list(ks = ~ arm, kg = ~ arm)),
+           survival::Surv(time, event) ~ arm, sim$data_long, sim$data_surv,
+           id_var = "id", time_var = "time", baseline = "weibull",
+           functional_forms = "log_value", ...)
+}
+
+test_that("nl_marker() builds and checks a parameter model", {
+  m <- nl_marker(sld ~ sf, params = list(ks = ~ arm, kg = ~ arm), random = c("ks", "kg"))
+  expect_s3_class(m, "jmjax_nl_marker")
+  expect_identical(m$param_names, c("bsld", "ks", "kg"))
+  expect_identical(m$random, c("ks", "kg"))
+  expect_identical(m$transform, c("exp", "exp", "exp"))
+  expect_identical(nl_marker(y ~ gsf)$transform, c("exp", "exp", "exp", "expit"))
+  expect_output(print(m), "Stein|sf")
+  expect_error(nl_marker(sld ~ nope), "unknown trajectory")
+  expect_error(nl_marker(sld ~ sf, params = list(zz = ~ arm)), "named after the parameters")
+  expect_error(jm_mle(m, survival::Surv(time, event) ~ 1, data.frame(), data.frame(),
+                      id_var = "id", time_var = "time"), "jm_bayes\\(\\) only")
+})
+
+test_that("a Stein-Fojo marker fits, with the parameter-level rotation and MAP start", {
+  skip_if_no_backend()
+  sim <- simulate_sf_os(n = 60, seed = 1)
+  fit <- sf_fit(sim, control = nl_ctrl())
+  nm <- names(fit$estimates)
+  expect_true(all(c("beta_sld_bsld_0", "beta_sld_ks_0", "beta_sld_ks_1", "beta_sld_kg_0",
+                    "beta_sld_kg_1", "sigma_e_sld", "alpha_sld_log_value",
+                    "sigma_b0", "sigma_b1", "sigma_b2", "rho_1_2") %in% nm))
+  rot <- fit$convergence$orthogonalize$rotation
+  expect_true(isTRUE(rot$applied))
+  expect_identical(rot$construction, "parameter_level")
+  expect_identical(as.integer(rot$k), 2L)                     # span{1, arm}
+  expect_identical(as.integer(rot$dense_block_size), 11L)      # 5 + 2 x 3
+  expect_true(isTRUE(fit$convergence$init$used))
+  pc <- fit$convergence$nl_param_corr$sld
+  expect_true(all(c("bsld~ks", "bsld~kg", "ks~kg") %in% names(pc)))
+  expect_identical(names(VarCorr(fit)$sd), c("sld:bsld", "sld:ks", "sld:kg"))
+  expect_true(all(is.finite(fit$estimates)))
+  expect_error(predict(fit, times = 1), "nonlinear")
+})
+
+test_that("the likelihood is exactly invariant along every parameter-level generator", {
+  skip_if_no_backend()
+  if (!identical(jmjax:::.backend_precision(), "float64")) skip("needs the float64 backend")
+  be <- jmjax:::.get_backend()
+  sim <- simulate_sf_os(n = 50, seed = 2)
+  fit <- sf_fit(sim, control = nl_ctrl(num_warmup = 3, num_samples = 3, init = "median",
+                                       return_backend_data = TRUE))
+  bd <- fit$backend_data
+  gens <- be$multi_model$absorbable_generators(bd)
+  expect_gte(length(gens), 2L)        # a basis of ker M: every d here (Z = I)
+  N <- nrow(sim$data_surv); Q <- 3L
+  set.seed(5)
+  R <- stats::cov2cor(crossprod(matrix(stats::rnorm(9), 3)) + diag(3))
+  sb <- c(0.3, 0.4, 0.5); L <- diag(sb) %*% t(chol(R))
+  base <- list(beta = c(log(60), 0.1, 0.3, log(0.3), -0.2), sigma_e = 0.12,
+               alpha = 0.5, log_lambda0 = -4.4, log_shape = log(1.3), gamma = -0.2,
+               sigma_b = sb, L_corr = t(chol(R)), b_std = matrix(stats::rnorm(N * Q), N))
+  ll <- function(pp) be$multi_model$evaluate_backend(bd, pp, likelihood_only = TRUE)
+  shift <- function(c, d, D) {
+    b <- base$b_std %*% t(L) + c * D
+    utils::modifyList(base, list(beta = base$beta + c * d, b_std = b %*% solve(t(L))))
+  }
+  l0 <- ll(base)
+  for (g in gens) {
+    for (c in c(-0.7, 0.4)) {
+      l1 <- ll(shift(c, as.numeric(g$d), as.matrix(g$Delta)))
+      expect_lt(abs(l1 - l0), 1e-10 * abs(l0), label = sprintf("|%.10f - %.10f|", l1, l0))
+    }
+  }
+  # a shift that is not absorbable (the arm effect on ks, without b) changes it
+  expect_gt(abs(ll(utils::modifyList(base, list(beta = base$beta + c(0, 0, 0.3, 0, 0)))) - l0), 1)
+
+  # rotation exactness: rotated against unrotated full log density
+  Qb <- reticulate::py_get_attr(be$multi_model, "_absorbable_basis_param")(
+    bd$nl_data[[1]]$Xpsi, bd$nl_data[[1]]$Zsel)[[1]]
+  V <- reticulate::py_get_attr(be$multi_model, "_householder_reflectors")(Qb)
+  ld0 <- be$multi_model$evaluate_backend(bd, base)
+  ld1 <- be$multi_model$evaluate_backend(bd, base, gen_reflectors = V)
+  expect_lt(abs(ld0 - ld1), 1e-10 * max(1, abs(ld0)))
+})
+
+test_that("a linear and a nonlinear marker stack, with one union basis", {
+  skip_if_no_backend()
+  sim <- simulate_sf_os(n = 60, seed = 4)
+  sim$data_surv$age <- stats::rnorm(60)
+  lin <- sim$data_long[sim$data_long$time <= 1, ]
+  lin$y <- 1 + 0.5 * lin$time + rep(stats::rnorm(60), table(lin$id)) + stats::rnorm(nrow(lin), 0, 0.3)
+  lin$age <- sim$data_surv$age[lin$id]
+  fit <- jm_bayes(list(sld = nl_marker(sld ~ sf, params = list(ks = ~ arm, kg = ~ arm)),
+                       lab = y ~ time + age),
+                  survival::Surv(time, event) ~ arm,
+                  list(sld = sim$data_long, lab = lin), sim$data_surv,
+                  id_var = "id", time_var = "time", baseline = "weibull",
+                  random_formula = list(lab = ~ time),
+                  control = nl_ctrl(num_warmup = 20, num_samples = 20))
+  rot <- fit$convergence$orthogonalize$rotation
+  expect_identical(rot$construction, "joint_multi_marker+parameter_level")
+  expect_identical(as.integer(rot$k), 3L)          # span{1, arm} + span{1, age}
+  expect_true(all(c("alpha_lab", "alpha_sld", "beta_lab_2", "beta_sld_kg_1") %in% names(fit$estimates)))
+  expect_identical(dim(VarCorr(fit)$corr), c(5L, 5L))
+})
+
+test_that("Stein-Fojo with overall survival: recovery", {
+  skip_if_no_backend()
+  skip_if_slow_mcmc()
+  sim <- simulate_sf_os(n = 300, seed = 11)
+  fit <- sf_fit(sim, control = list(num_warmup = 1000, num_samples = 1000, num_chains = 2,
+                                    progress_bar = FALSE, seed = 11, re_structure = "diagonal"))
+  tr <- sim$truth; est <- fit$estimates; se <- fit$se
+  within <- function(nm, truth) expect_lt(abs(est[[nm]] - truth), 3 * se[[nm]],
+    label = sprintf("%s: %.4f vs truth %.4f (se %.4f)", nm, est[[nm]], truth, se[[nm]]))
+  bn <- c("beta_sld_bsld_0", "beta_sld_ks_0", "beta_sld_ks_1", "beta_sld_kg_0", "beta_sld_kg_1")
+  for (j in seq_along(bn)) within(bn[j], tr$beta[j])
+  for (j in 1:3) within(paste0("sigma_b", j - 1), tr$omega[j])
+  within("sigma_e_sld", tr$sigma); within("alpha_sld_log_value", tr$alpha)
+  within("gamma_0", tr$gamma); within("shape", tr$shape)
+  expect_lt(max(unlist(fit$diagnostics$rhat), na.rm = TRUE), 1.05)
+})
+
+# ---- ODE markers ------------------------------------------------------------
+skip_if_no_ode <- function() {
+  skip_if_no_backend()
+  if (!reticulate::py_module_available("diffrax")) skip("diffrax not installed")
+}
+ode_base <- function(N, Q = 3L, beta = c(log(60), 0.1, 0.3, log(0.3), -0.2)) {
+  set.seed(5)
+  R <- stats::cov2cor(crossprod(matrix(stats::rnorm(Q * Q), Q)) + diag(Q))
+  list(beta = beta, sigma_e = 0.12, alpha = 0.5, log_lambda0 = -4.4,
+       log_shape = log(1.3), gamma = -0.2, sigma_b = seq(0.3, 0.5, length.out = Q),
+       L_corr = t(chol(R)), b_std = matrix(stats::rnorm(N * Q), N))
+}
+bd_of <- function(model, sim, ...) {
+  f <- jm_bayes(model, survival::Surv(time, event) ~ arm, sim$data_long, sim$data_surv,
+                id_var = "id", time_var = "time", baseline = "weibull",
+                functional_forms = "log_value",
+                control = nl_ctrl(num_warmup = 2, num_samples = 2, init = "median",
+                                  return_backend_data = TRUE, ...))
+  f$backend_data
+}
+
+test_that("Stein-Fojo through diffrax agrees with the closed form (log density and gradient)", {
+  skip_if_no_ode()
+  if (!identical(jmjax:::.backend_precision(), "float64")) skip("needs the float64 backend")
+  be <- jmjax:::.get_backend()
+  sim <- simulate_sf_os(n = 30, seed = 6)
+  pr <- list(ks = ~ arm, kg = ~ arm)
+  bd_cf <- bd_of(nl_marker(sld ~ sf, params = pr), sim)
+  bd_od <- bd_of(nl_marker(sld ~ sf_ode, params = pr), sim, ode_rtol = 1e-10, ode_atol = 1e-12)
+  p0 <- ode_base(30)
+  a <- be$multi_model$evaluate_backend(bd_cf, p0, grad_wrt = "beta")
+  b <- be$multi_model$evaluate_backend(bd_od, p0, grad_wrt = "beta")
+  expect_lt(abs(a[[1]] - b[[1]]), 1e-7 * abs(a[[1]]))
+  expect_lt(max(abs(a[[2]] - b[[2]])), 1e-5 * max(1, max(abs(a[[2]]))))
+  # finite differences against autodiff through the solver
+  h <- 1e-5
+  fd <- vapply(seq_along(p0$beta), function(j) {
+    e <- replace(numeric(5), j, h)
+    (be$multi_model$evaluate_backend(bd_od, utils::modifyList(p0, list(beta = p0$beta + e))) -
+       be$multi_model$evaluate_backend(bd_od, utils::modifyList(p0, list(beta = p0$beta - e)))) / (2 * h)
+  }, numeric(1))
+  expect_lt(max(abs(fd - b[[2]])), 1e-4 * max(1, max(abs(b[[2]]))))
+})
+
+test_that("ODE markers: exact invariance along the generators, through the solver", {
+  skip_if_no_ode()
+  if (!identical(jmjax:::.backend_precision(), "float64")) skip("needs the float64 backend")
+  be <- jmjax:::.get_backend()
+  sim <- simulate_claret_os(n = 30, seed = 7)
+  m <- nl_marker(sld ~ claret, params = list(kd = ~ arm), random = c("bsld", "kg", "kd"))
+  bd <- bd_of(m, sim)
+  gens <- be$multi_model$absorbable_generators(bd)
+  expect_gte(length(gens), 1L)
+  p0 <- ode_base(30, beta = c(log(60), log(0.4), log(1.5), 0.3, 0))
+  L <- diag(p0$sigma_b) %*% p0$L_corr
+  ll <- function(pp) be$multi_model$evaluate_backend(bd, pp, likelihood_only = TRUE)
+  l0 <- ll(p0)
+  for (g in gens) {
+    b <- p0$b_std %*% t(L) + 0.5 * as.matrix(g$Delta)
+    l1 <- ll(utils::modifyList(p0, list(beta = p0$beta + 0.5 * as.numeric(g$d),
+                                         b_std = b %*% solve(t(L)))))
+    expect_lt(abs(l1 - l0), 1e-8 * abs(l0))
+  }
+  expect_gt(abs(ll(utils::modifyList(p0, list(beta = p0$beta + c(0, 0, 0, 0.3, 0)))) - l0), 1)
+  # lambda has no random effect: covariates of lambda alone would not be absorbable,
+  # and the basis is span{1, arm} from bsld, kg, kd
+  rot_k <- reticulate::py_get_attr(be$multi_model, "_absorbable_basis_param")(
+    bd$nl_data[[1]]$Xpsi, bd$nl_data[[1]]$Zsel)[[2]]$k
+  expect_identical(as.integer(rot_k), 2L)
+})
+
+test_that("the cumulative hazard as an ODE state agrees with the quadrature", {
+  skip_if_no_ode()
+  be <- jmjax:::.get_backend()
+  sim <- simulate_sf_os(n = 30, seed = 8)
+  pr <- list(ks = ~ arm, kg = ~ arm)
+  m <- nl_marker(sld ~ sf_ode, params = pr)
+  bd_q <- bd_of(m, sim, ode_rtol = 1e-10, ode_atol = 1e-12)
+  bd_o <- bd_of(m, sim, ode_rtol = 1e-10, ode_atol = 1e-12, cumhaz = "ode")
+  p0 <- ode_base(30)
+  a <- be$multi_model$evaluate_backend(bd_q, p0)
+  b <- be$multi_model$evaluate_backend(bd_o, p0)
+  expect_lt(abs(a - b), 1e-4 * max(1, abs(a)))
+})
+
+test_that("a user ODE file gives the same log density as the built-in Claret model", {
+  skip_if_no_ode()
+  be <- jmjax:::.get_backend()
+  f <- tempfile(fileext = ".py")
+  writeLines(c("import jax.numpy as jnp",
+               "def rhs(t, y, theta, u):",
+               "    return (theta[1] - theta[2] * jnp.exp(-theta[3] * t)) * y",
+               "def y0(theta, u):",
+               "    return jnp.atleast_1d(theta[0])"), f)
+  sim <- simulate_claret_os(n = 25, seed = 9)
+  bd_b <- bd_of(nl_marker(sld ~ claret, params = list(kd = ~ arm)), sim)
+  bd_u <- bd_of(nl_marker(sld ~ ode, params = list(kd = ~ arm), ode_file = f,
+                          param_names = c("bsld", "kg", "kd", "lambda")), sim)
+  p0 <- ode_base(25, Q = 4L, beta = c(log(60), log(0.4), log(1.5), 0.3, 0))
+  expect_equal(be$multi_model$evaluate_backend(bd_u, p0),
+               be$multi_model$evaluate_backend(bd_b, p0), tolerance = 1e-10)
+})
+
+test_that("a Claret ODE marker fits (fast) and reports solver failures", {
+  skip_if_no_ode()
+  sim <- simulate_claret_os(n = 40, seed = 10)
+  fit <- jm_bayes(nl_marker(sld ~ claret, params = list(kd = ~ arm),
+                            random = c("bsld", "kg", "kd")),
+                  survival::Surv(time, event) ~ arm, sim$data_long, sim$data_surv,
+                  id_var = "id", time_var = "time", baseline = "weibull",
+                  functional_forms = "log_value", control = nl_ctrl(num_warmup = 20, num_samples = 20))
+  expect_true(all(is.finite(fit$estimates)))
+  expect_identical(as.integer(fit$convergence$orthogonalize$rotation$k), 2L)
+  expect_false(is.null(fit$convergence$ode_failures_at_draws))
+})
+
+test_that("Claret ODE with overall survival: recovery", {
+  skip_if_no_ode()
+  skip_if_slow_mcmc()
+  sim <- simulate_claret_os(n = 200, seed = 12)
+  fit <- jm_bayes(nl_marker(sld ~ claret, params = list(kd = ~ arm),
+                            random = c("bsld", "kg", "kd")),
+                  survival::Surv(time, event) ~ arm, sim$data_long, sim$data_surv,
+                  id_var = "id", time_var = "time", baseline = "weibull",
+                  functional_forms = "log_value",
+                  control = list(num_warmup = 500, num_samples = 500, num_chains = 2,
+                                 progress_bar = FALSE, seed = 12, re_structure = "diagonal"))
+  tr <- sim$truth; est <- fit$estimates; se <- fit$se
+  within <- function(nm, truth) expect_lt(abs(est[[nm]] - truth), 3 * se[[nm]],
+    label = sprintf("%s: %.4f vs truth %.4f (se %.4f)", nm, est[[nm]], truth, se[[nm]]))
+  bn <- c("beta_sld_bsld_0", "beta_sld_kg_0", "beta_sld_kd_0", "beta_sld_kd_1", "beta_sld_lambda_0")
+  for (j in seq_along(bn)) within(bn[j], tr$beta[j])
+  within("alpha_sld_log_value", tr$alpha); within("sigma_e_sld", tr$sigma)
+  expect_lt(max(unlist(fit$diagnostics$rhat), na.rm = TRUE), 1.05)
+})

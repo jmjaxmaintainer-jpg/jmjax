@@ -866,8 +866,12 @@ jm_fit <- function(long_formula,
   # Several longitudinal markers: long_formula is a named list. Two or more
   # go to the multi-marker path (R/jm_fit_multi.R, MCMC only); a list of one
   # is unwrapped and fitted by the code below, exactly as the plain formula.
+  if (.jmjax_is_nl(long_formula)) {
+    long_formula <- stats::setNames(list(long_formula), long_formula$response)
+  }
   if (.jmjax_is_multi(long_formula)) {
-    if (length(long_formula) >= 2L) {
+    if (length(long_formula) >= 2L ||
+        any(vapply(long_formula, .jmjax_is_nl, logical(1)))) {
       return(.jm_fit_multi(long_formula, surv_formula, data_long, data_surv,
                            id_var, time_var, method, random_formula,
                            functional_forms, marker_var, control))

@@ -124,27 +124,47 @@
     stop("long_formula must be a list with unique, non-empty names, one per marker ",
          "(e.g. list(bili = log(serBilir) ~ year, alb = albumin ~ year)).", call. = FALSE)
   }
-  if (!all(vapply(long_formula, inherits, logical(1), "formula"))) {
-    stop("every element of long_formula must be a formula.", call. = FALSE)
+  is_nl <- vapply(long_formula, .jmjax_is_nl, logical(1))
+  if (!all(is_nl | vapply(long_formula, inherits, logical(1), "formula"))) {
+    stop("every element of long_formula must be a formula or an nl_marker().", call. = FALSE)
   }
-  per_marker <- function(x, what, default = NULL) {
-    if (is.null(x)) return(stats::setNames(rep(list(default), K), markers))
-    if (inherits(x, "formula")) return(stats::setNames(rep(list(x), K), markers))
-    if (!is.list(x) || is.null(names(x)) || !all(markers %in% names(x))) {
+  lin_m <- markers[!is_nl]
+  # A single formula applies to every linear marker; a list is named like
+  # long_formula and may leave out nonlinear markers (their random effects
+  # and default association come from nl_marker()).
+  per_marker <- function(x, what, need = lin_m) {
+    out <- stats::setNames(rep(list(NULL), K), markers)
+    if (is.null(x)) return(out)
+    if (inherits(x, "formula")) { out[need] <- rep(list(x), length(need)); return(out) }
+    if (!is.list(x) || is.null(names(x)) || !all(need %in% names(x))) {
       stop(what, " must be a formula applied to every marker, or a list named like ",
-           "long_formula (", paste(markers, collapse = ", "), ").", call. = FALSE)
+           "long_formula (", paste(need, collapse = ", "), ").", call. = FALSE)
     }
-    x[markers]
+    for (m in intersect(names(x), markers)) out[m] <- list(x[[m]])
+    out
   }
   random_formula <- per_marker(random_formula, "random_formula")
-  if (any(vapply(random_formula, is.null, logical(1)))) {
+  if (any(vapply(random_formula[lin_m], is.null, logical(1)))) {
     stop("random_formula is required for several markers (e.g. ~ year, or a list ",
          "with one per marker).", call. = FALSE)
   }
-  functional_forms <- per_marker(functional_forms, "functional_forms")
+  ff <- functional_forms
+  functional_forms <- stats::setNames(rep(list(NULL), K), markers)
+  if (inherits(ff, "formula")) {
+    functional_forms[lin_m] <- rep(list(ff), length(lin_m))
+  } else if (is.list(ff)) {
+    for (m in intersect(names(ff), markers)) functional_forms[m] <- list(ff[[m]])
+  } else if (is.character(ff) && K == 1L) {
+    functional_forms[[1]] <- ff
+  } else if (!is.null(ff)) {
+    stop("functional_forms must be a formula (applied to every linear marker) or a list ",
+         "named like long_formula.", call. = FALSE)
+  }
 
   # ---- data per marker ------------------------------------------------
-  if (is.data.frame(data_long)) {
+  if (is.data.frame(data_long) && K == 1L && is.null(marker_var)) {
+    dls <- stats::setNames(list(data_long), markers)
+  } else if (is.data.frame(data_long)) {
     if (is.null(marker_var) || !marker_var %in% names(data_long)) {
       stop("with several markers, data_long is either a named list of data frames ",
            "(one per marker) or one data frame with a marker column named by ",
@@ -161,10 +181,9 @@
     dls <- data_long[markers]
   }
   for (m in markers) {
-    resp <- all.vars(long_formula[[m]])[1]
-    keep <- stats::complete.cases(dls[[m]][, intersect(
-      c(id_var, time_var, all.vars(long_formula[[m]]), all.vars(random_formula[[m]])),
-      names(dls[[m]])), drop = FALSE])
+    vv <- if (is_nl[[m]]) c(id_var, time_var, long_formula[[m]]$response) else
+      c(id_var, time_var, all.vars(long_formula[[m]]), all.vars(random_formula[[m]]))
+    keep <- stats::complete.cases(dls[[m]][, intersect(vv, names(dls[[m]])), drop = FALSE])
     dls[[m]] <- dls[[m]][keep, , drop = FALSE]
     if (!nrow(dls[[m]])) stop("marker '", m, "' has no complete rows.", call. = FALSE)
   }
@@ -191,7 +210,7 @@
   do_std <- !isFALSE(control$standardize_covariates)
   internal_data <- function(m, scale_on) {
     d <- dls[[m]]
-    if (!scale_on) return(d)
+    if (!scale_on || is_nl[[m]]) return(d)
     d[[time_var]] <- d[[time_var]] / c_time
     if (do_std) {
       cand <- setdiff(all.vars(stats::delete.response(stats::terms(long_formula[[m]]))),
@@ -210,6 +229,12 @@
   blocks <- vector("list", K); names(blocks) <- markers
   notes <- character(0)
   for (m in markers) {
+    if (is_nl[[m]]) {
+      blocks[[m]] <- .nl_block(long_formula[[m]], m, dls[[m]], data_surv, id_var,
+                               time_var, subj_ids, surv_arr$T_surv)
+      blocks[[m]]$forms <- .nl_forms(functional_forms[[m]], long_formula[[m]], m)
+      next
+    }
     lf <- long_formula[[m]]; rf <- random_formula[[m]]
     d0 <- dls[[m]]
     tl0 <- .jmjax_fixed_terms(lf, d0); tr0 <- .jmjax_fixed_terms(rf, d0)
@@ -249,7 +274,7 @@
       if (f == "area") { xs$S <- xs$S * ck; xs$Q <- xs$Q * ck; zs$S <- zs$S * ck; zs$Q <- zs$Q * ck }
       list(form = f, XS = xs$S, XQ = xs$Q, ZS = zs$S, ZQ = zs$Q)
     })
-    blocks[[m]] <- list(X = X, Z = Z, y = as.numeric(y),
+    blocks[[m]] <- list(kind = "linear", X = X, Z = Z, y = as.numeric(y),
                         subj = match(di[[id_var]], subj_ids) - 1L,
                         x_names = colnames(X0), z_names = colnames(Z0),
                         A = A, B = B, chans = chans, data_int = di, lf = lf, rf = rf)
@@ -261,21 +286,22 @@
   }
 
   # ---- stack: block-diagonal X and Z, flat rows ----------------------
-  p <- vapply(blocks, function(b) ncol(b$X), integer(1))
-  q <- vapply(blocks, function(b) ncol(b$Z), integer(1))
+  p <- vapply(blocks, function(b) if (b$kind == "linear") ncol(b$X) else b$p, integer(1))
+  q <- vapply(blocks, function(b) if (b$kind == "linear") ncol(b$Z) else b$q, integer(1))
   P <- sum(p); Q <- sum(q)
   po <- c(0L, cumsum(p)); qo <- c(0L, cumsum(q))
-  n_k <- vapply(blocks, function(b) nrow(b$X), integer(1))
-  Xf <- matrix(0, sum(n_k), P); Zf <- matrix(0, sum(n_k), Q)
+  n_k <- vapply(blocks, function(b) if (b$kind == "linear") nrow(b$X) else b$n, integer(1))
+  n_lin <- sum(n_k[!is_nl])
+  Xf <- matrix(0, n_lin, P); Zf <- matrix(0, n_lin, Q)
   yf <- numeric(0); sf <- integer(0); mf <- integer(0); r0 <- 0L
-  for (k in seq_len(K)) {
+  for (k in which(!is_nl)) {
     b <- blocks[[k]]; rr <- r0 + seq_len(n_k[k])
     Xf[rr, po[k] + seq_len(p[k])] <- b$X
     Zf[rr, qo[k] + seq_len(q[k])] <- b$Z
     yf <- c(yf, b$y); sf <- c(sf, b$subj); mf <- c(mf, rep(k - 1L, n_k[k]))
     r0 <- r0 + n_k[k]
   }
-  chan_list <- unlist(lapply(seq_len(K), function(k)
+  chan_list <- unlist(lapply(which(!is_nl), function(k)
     lapply(blocks[[k]]$chans, function(ch) c(ch, k = k))), recursive = FALSE)
   C <- length(chan_list); nq <- ncol(surv_arr$t_quad)
   XS <- array(0, c(C, N, P)); ZS <- array(0, c(C, N, Q))
@@ -290,13 +316,41 @@
     alpha_names[cc] <- if (ch$form == "value") paste0("alpha_", markers[k]) else
       paste0("alpha_", markers[k], "_", ch$form)
   }
-  A_all <- matrix(0, P, P); B_all <- matrix(0, Q, Q)
-  for (k in seq_len(K)) {
+  # nonlinear markers' association channels follow the linear ones
+  nl_specs <- list(); nl_data <- list(); sigma_p_names <- character(0)
+  for (k in which(is_nl)) {
+    b <- blocks[[k]]; sp <- b$spec
+    sp_idx <- -1L
+    if (sp$error == "combined") {
+      sigma_p_names <- c(sigma_p_names, paste0("sigma_p_", markers[k]))
+      sp_idx <- length(sigma_p_names) - 1L
+    }
+    fnames <- vapply(b$forms, function(f) {
+      if (f == "value") return("")
+      if (startsWith(f, "psi:")) return(paste0("_", sp$param_names[as.integer(sub("psi:", "", f)) + 1L]))
+      paste0("_", f)
+    }, character(1))
+    alpha_names <- c(alpha_names, paste0("alpha_", markers[k], fnames))
+    nl_specs[[length(nl_specs) + 1L]] <- list(
+      name = markers[k], kind = sp$kind, transforms = sp$transform, params = sp$param_names,
+      error = sp$error, beta_start = po[k], p = p[k], b_start = qo[k], q = q[k],
+      sigma_index = k - 1L, sigma_p_index = sp_idx, forms = b$forms,
+      ode_file = sp$ode_file, solver = control$ode_solver %||% "tsit5",
+      rtol = control$ode_rtol %||% 1e-6, atol = control$ode_atol %||% 1e-8,
+      max_steps = as.integer(control$ode_max_steps %||% 4096L),
+      cumhaz = if (isTRUE(sp$is_ode)) control$cumhaz %||% "quadrature" else "quadrature")
+    nl_data[[length(nl_data) + 1L]] <- list(Xpsi = b$Xpsi, Zsel = b$Zsel, y = b$y,
+                                            t = b$t, subj = as.integer(b$subj), u = b$u)
+    if (isTRUE(sp$is_ode)) .jmjax_require_ode()
+  }
+  A_all <- diag(P); B_all <- diag(Q)
+  for (k in which(!is_nl)) {
     A_all[po[k] + seq_len(p[k]), po[k] + seq_len(p[k])] <- blocks[[k]]$A
     B_all[qo[k] + seq_len(q[k]), qo[k] + seq_len(q[k])] <- blocks[[k]]$B
   }
   beta_names <- unlist(lapply(seq_len(K), function(k)
-    paste0("beta_", markers[k], "_", seq_len(p[k]) - 1L)))
+    if (is_nl[k]) paste0("beta_", markers[k], "_", blocks[[k]]$beta_names) else
+      paste0("beta_", markers[k], "_", seq_len(p[k]) - 1L)))
   sigma_e_names <- paste0("sigma_e_", markers)
   re_names <- unlist(lapply(seq_len(K), function(k)
     paste0(markers[k], ":", blocks[[k]]$z_names)))
@@ -308,6 +362,12 @@
     bm <- numeric(0); bs <- numeric(0); sem <- numeric(0); sbm <- numeric(0)
     for (k in seq_len(K)) {
       b <- blocks[[k]]
+      if (b$kind == "nonlinear") {
+        prefit[k] <- "nonlinear"
+        bm <- c(bm, b$beta_prior_mean); bs <- c(bs, b$beta_prior_sd)
+        sem <- c(sem, b$sigma_scale); sbm <- c(sbm, b$sigma_b_scale)
+        next
+      }
       pf <- .jmjax_lme_prefit(b$lf, b$rf, id_var, b$data_int,
                               nlme::lmeControl(opt = "optim"))
       prefit[k] <- pf$structure
@@ -326,8 +386,25 @@
     }
     if (length(bm) == P) {
       ctl_py$beta_prior_mean <- bm; ctl_py$beta_prior_sd <- bs
-      ctl_py$sigma_e_prior_mean <- sem; ctl_py$sigma_b_prior_mean <- sbm
+      if (any(is_nl)) {
+        # With a nonlinear marker the residual and random-effect SDs get
+        # half-normal priors (EB Gamma priors are fragile there): scale
+        # 2 x the lme() estimate for a linear marker, the defaults of
+        # nl_marker() for a nonlinear one.
+        lin_k <- rep(!is_nl, q); lin_e <- !is_nl
+        ctl_py$sigma_e_hn_scale <- ifelse(lin_e, 2 * sem, sem)
+        ctl_py$sigma_b_hn_scale <- ifelse(lin_k, 2 * sbm, sbm)
+      } else {
+        ctl_py$sigma_e_prior_mean <- sem; ctl_py$sigma_b_prior_mean <- sbm
+      }
     }
+  } else if (any(is_nl)) {
+    stop("nonlinear markers need their default priors; empirical_bayes_prior = FALSE ",
+         "is not supported with them (override with control$beta_prior_mean / ",
+         "beta_prior_sd instead).", call. = FALSE)
+  }
+  for (nm in c("beta_prior_mean", "beta_prior_sd")) {
+    if (!is.null(control[[nm]])) ctl_py[[nm]] <- control[[nm]]
   }
   if (any(prefit == "diagonal")) {
     message("jm_bayes(): the lme() pre-fit used a diagonal random-effects covariance ",
@@ -354,15 +431,22 @@
   ctl_py$lkj_concentration <- control$lkj_concentration %||% 3.0
 
   backend <- .get_backend()
-  args <- list(y = yf, X = Xf, Z = Zf, subj = as.integer(sf), marker = as.integer(mf),
-               XS = XS, ZS = ZS, XQ = XQ, ZQ = ZQ,
+  no_lin <- !any(!is_nl)
+  args <- list(y = if (no_lin) NULL else yf, X = if (no_lin) NULL else Xf,
+               Z = if (no_lin) NULL else Zf,
+               subj = if (no_lin) NULL else as.integer(sf),
+               marker = if (no_lin) NULL else as.integer(mf),
+               XS = if (no_lin) NULL else XS, ZS = if (no_lin) NULL else ZS,
+               XQ = if (no_lin) NULL else XQ, ZQ = if (no_lin) NULL else ZQ,
                T_surv = as.numeric(surv_arr$T_surv), event = as.numeric(surv_arr$event),
                t_quad = surv_arr$t_quad, gk_weights = as.numeric(surv_arr$gk_weights),
                B_T = B_T, B_quad = B_quad, n_splines = n_splines,
                block_sizes = as.integer(q), beta_names = beta_names,
                sigma_e_names = sigma_e_names, alpha_names = alpha_names,
                beta_transform = A_all, re_transform = B_all, W_surv = W_surv,
-               control = ctl_py)
+               control = ctl_py, nl_specs = if (length(nl_specs)) nl_specs else NULL,
+               nl_data = if (length(nl_data)) nl_data else NULL, n_beta = as.integer(P),
+               sigma_p_names = if (length(sigma_p_names)) sigma_p_names else NULL)
   res <- do.call(backend$multi_model$fit_nuts_multi, args)
 
   cv <- res$convergence
@@ -400,6 +484,12 @@
           marker = rep(markers, p),
           term = unlist(lapply(blocks, `[[`, "x_names")), stringsAsFactors = FALSE),
         alpha_names = alpha_names, sigma_e_names = sigma_e_names,
+        sigma_p_names = sigma_p_names,
+        nonlinear = stats::setNames(lapply(which(is_nl), function(k) {
+          sp <- blocks[[k]]$spec
+          list(kind = sp$kind, param_names = sp$param_names, random = sp$random,
+               transform = sp$transform, error = sp$error, forms = blocks[[k]]$forms)
+        }), markers[is_nl]),
         n_obs_per_marker = n_k,
         subj_ids = subj_ids,
         T_surv = as.numeric(surv_arr$T_surv), event = as.numeric(surv_arr$event)),

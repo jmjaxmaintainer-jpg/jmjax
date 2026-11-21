@@ -63,7 +63,8 @@ from numpyro.infer.initialization import init_to_median
 from numpyro.diagnostics import summary as numpyro_summary
 
 from .absorbable import (_absorbable_basis_multi, _householder_reflectors,
-                         _apply_reflectors)
+                         _apply_reflectors, _absorbable_basis_param, _union_basis)
+from . import nonlinear as _nl
 
 RHAT_CONVERGED_THRESHOLD = 1.05
 
@@ -87,25 +88,35 @@ def build_model_multi(P, Q, n_splines, block_sizes, baseline_hazard="spline",
                       lkj_concentration=3.0, alpha_prior_sd=2.0,
                       gamma_prior_sd=2.0, spline_penalty_shape=5.0,
                       spline_penalty_rate=0.5, gen_reflectors=None,
-                      center_absorbable=False):
-    """Return the NumPyro model for K = len(block_sizes) markers."""
-    K = len(block_sizes)
+                      center_absorbable=False, nl_specs=None, n_markers=None,
+                      sigma_e_hn_scale=None, sigma_b_hn_scale=None, n_sigma_p=0):
+    """Return the NumPyro model for the markers: linear ones through the flat
+    arrays (X, Z, ...), nonlinear ones (jmjax 0.6.0) through nl_specs
+    (static, one dict per marker) and the model argument nl_data."""
+    nl_specs = list(nl_specs or [])
+    K = int(n_markers) if n_markers is not None else len(block_sizes)
+    C_nl = int(sum(len(sp["forms"]) for sp in nl_specs))
 
     def model(y, X, Z, subj, marker, XS, ZS, XQ, ZQ, T_surv, event, t_quad,
-              gk_weights, B_T, B_quad, N_sub, W_surv=None):
-        C = XS.shape[0]
+              gk_weights, B_T, B_quad, N_sub, W_surv=None, nl_data=None):
+        C_lin = XS.shape[0]
+        C = C_lin + C_nl
         # ---- fixed effects, residual SDs, association -----------------
         if beta_prior_mean is not None:
             beta = numpyro.sample("beta", dist.Normal(jnp.asarray(beta_prior_mean),
                                                       jnp.asarray(beta_prior_sd)))
         else:
             beta = numpyro.sample("beta", dist.Normal(0.0, 5.0).expand([P]))
-        if sigma_e_prior_mean is not None:
+        if sigma_e_hn_scale is not None:
+            sigma_e = numpyro.sample("sigma_e", dist.HalfNormal(jnp.asarray(sigma_e_hn_scale)))
+        elif sigma_e_prior_mean is not None:
             _m = jnp.maximum(jnp.asarray(sigma_e_prior_mean), 1e-8)
             sigma_e = numpyro.sample("sigma_e", dist.Gamma(sigma_e_prior_shape,
                                                            sigma_e_prior_shape / _m))
         else:
             sigma_e = numpyro.sample("sigma_e", dist.HalfNormal(2.0).expand([K]))
+        sigma_p = (numpyro.sample("sigma_p", dist.HalfNormal(0.5).expand([n_sigma_p]))
+                   if n_sigma_p > 0 else None)
         alpha = numpyro.sample("alpha", dist.Normal(0.0, alpha_prior_sd).expand([C]))
 
         gamma_term = 0.0
@@ -139,7 +150,9 @@ def build_model_multi(P, Q, n_splines, block_sizes, baseline_hazard="spline",
             log_h0_quad = jnp.einsum("nks,s->nk", B_quad, W)
 
         # ---- random effects -------------------------------------------
-        if sigma_b_prior_mean is not None:
+        if sigma_b_hn_scale is not None:
+            sigma_b = numpyro.sample("sigma_b", dist.HalfNormal(jnp.asarray(sigma_b_hn_scale)))
+        elif sigma_b_prior_mean is not None:
             _sm = jnp.maximum(jnp.asarray(sigma_b_prior_mean), 1e-8)
             sigma_b = numpyro.sample("sigma_b", dist.Gamma(sigma_b_prior_shape,
                                                            sigma_b_prior_shape / _sm))
@@ -147,13 +160,18 @@ def build_model_multi(P, Q, n_splines, block_sizes, baseline_hazard="spline",
             sigma_b = numpyro.sample("sigma_b", dist.HalfNormal(2.0).expand([Q]))
         if re_structure == "block":
             L_blocks = []
+            sizes_nz = []
             for k, s in enumerate(block_sizes):
                 if s >= 2:
                     L_blocks.append(numpyro.sample(
                         "L_corr_%d" % k, dist.LKJCholesky(s, concentration=lkj_concentration)))
-                else:
+                    sizes_nz.append(s)
+                elif s == 1:
                     L_blocks.append(jnp.ones((1, 1)))
-            L_corr = numpyro.deterministic("L_corr", _blockdiag_corr(L_blocks, block_sizes))
+                    sizes_nz.append(s)
+            L_corr = numpyro.deterministic("L_corr", _blockdiag_corr(L_blocks, sizes_nz))
+        elif re_structure == "diagonal":
+            L_corr = numpyro.deterministic("L_corr", jnp.eye(Q))
         else:
             L_corr = numpyro.sample("L_corr", dist.LKJCholesky(Q, concentration=lkj_concentration))
         L = sigma_b[:, None] * L_corr
@@ -179,18 +197,51 @@ def build_model_multi(P, Q, n_splines, block_sizes, baseline_hazard="spline",
             b_std = numpyro.sample("b_std", dist.Normal(0.0, 1.0).expand([N_sub, Q]).to_event(2))
             b = numpyro.deterministic("b", b_std @ L.T)
 
-        # ---- longitudinal likelihood (flat over markers) --------------
-        mu = X @ beta + jnp.sum(Z * b[subj], axis=-1)
-        numpyro.factor("y_obs", jnp.sum(dist.Normal(mu, sigma_e[marker]).log_prob(y)))
+        # ---- longitudinal likelihood (flat over linear markers) -------
+        if X.shape[0] > 0:
+            mu = X @ beta + jnp.sum(Z * b[subj], axis=-1)
+            numpyro.factor("y_obs", jnp.sum(dist.Normal(mu, sigma_e[marker]).log_prob(y)))
 
         # ---- survival likelihood --------------------------------------
-        m_T = jnp.einsum("cnp,p->cn", XS, beta) + jnp.einsum("cnq,nq->cn", ZS, b)
-        m_Q = jnp.einsum("cnkp,p->cnk", XQ, beta) + jnp.einsum("cnkq,nq->cnk", ZQ, b)
-        eta_T = gamma_term + jnp.einsum("c,cn->n", alpha, m_T)
-        eta_Q = (gamma_term[:, None] if W_surv is not None else 0.0) \
-            + jnp.einsum("c,cnk->nk", alpha, m_Q)
+        eta_T = gamma_term + 0.0 * T_surv
+        eta_Q = (gamma_term[:, None] if W_surv is not None else 0.0) + 0.0 * t_quad
+        if C_lin > 0:
+            m_T = jnp.einsum("cnp,p->cn", XS, beta) + jnp.einsum("cnq,nq->cn", ZS, b)
+            m_Q = jnp.einsum("cnkp,p->cnk", XQ, beta) + jnp.einsum("cnkq,nq->cnk", ZQ, b)
+            eta_T = eta_T + jnp.einsum("c,cn->n", alpha[:C_lin], m_T)
+            eta_Q = eta_Q + jnp.einsum("c,cnk->nk", alpha[:C_lin], m_Q)
+
+        # ---- nonlinear markers ----------------------------------------
+        c0 = C_lin
+        Lambda_T = None
+        for j, sp in enumerate(nl_specs):
+            d = dict(nl_data[j])
+            d["sigma"] = sigma_e[sp["sigma_index"]]
+            if sp["error"] == "combined":
+                d["sigma_p"] = sigma_p[sp["sigma_p_index"]]
+            d["T_surv"] = T_surv; d["t_quad"] = t_quad
+            nc_ = len(sp["forms"])
+            hz = None
+            if sp.get("cumhaz") == "ode":
+                # the cumulative hazard as an extra ODE state (Weibull
+                # baseline, this marker the only one; checked in fit_nuts_multi)
+                hz = {"log_lambda0": log_lambda0, "shape": shape,
+                      "alpha": alpha[c0:c0 + nc_],
+                      "lin": gamma_term + 0.0 * T_surv}
+            ll, chT, chQ, _, info = _nl.marker_terms(sp, d, beta, b, hz)
+            numpyro.factor("nl_obs_%d" % j, ll)
+            if info is not None:
+                numpyro.deterministic("ode_fail_%d" % j, info["n_fail"])
+                if "Lambda_T" in info:
+                    Lambda_T = info["Lambda_T"]
+            eta_T = eta_T + jnp.einsum("c,cn->n", alpha[c0:c0 + nc_], chT)
+            eta_Q = eta_Q + jnp.einsum("c,cnk->nk", alpha[c0:c0 + nc_], chQ)
+            c0 += nc_
         log_hazard = log_h0_T + eta_T
-        cum_hazard = T_surv * jnp.sum(jnp.exp(log_h0_quad + eta_Q) * gk_weights[None, :], axis=1)
+        if Lambda_T is not None:
+            cum_hazard = Lambda_T
+        else:
+            cum_hazard = T_surv * jnp.sum(jnp.exp(log_h0_quad + eta_Q) * gk_weights[None, :], axis=1)
         numpyro.factor("surv_log_prob", jnp.sum(event * log_hazard - cum_hazard))
 
     return model
@@ -215,37 +266,163 @@ def _transform_draws(samples, A, B, block_mode, block_sizes):
     return out
 
 
+def _prep_nl(nl_specs, nl_data, T_surv=None, t_quad=None):
+    """Normalize the nonlinear-marker specs and data passed from R; for ODE
+    markers also build each subject's save-time grid (ode.time_grid)."""
+    from . import ode as _ode
+    specs, data = [], []
+    for sp, d in zip(list(nl_specs or []), list(nl_data or [])):
+        sp = dict(sp)
+        out = {"name": str(sp["name"]), "kind": str(sp["kind"]),
+               "transforms": [str(v) for v in np.atleast_1d(sp["transforms"])],
+               "params": [str(v) for v in np.atleast_1d(sp["params"])],
+               "error": str(sp["error"]),
+               "beta_start": int(sp["beta_start"]), "p": int(sp["p"]),
+               "b_start": int(sp["b_start"]), "q": int(sp["q"]),
+               "sigma_index": int(sp["sigma_index"]),
+               "sigma_p_index": int(sp.get("sigma_p_index", -1)),
+               "forms": [str(v) for v in np.atleast_1d(sp["forms"])],
+               "ode_file": None if sp.get("ode_file") is None else str(sp["ode_file"]),
+               "solver": str(sp.get("solver", "tsit5")), "rtol": float(sp.get("rtol", 1e-6)),
+               "atol": float(sp.get("atol", 1e-8)), "max_steps": int(sp.get("max_steps", 4096)),
+               "cumhaz": str(sp.get("cumhaz", "quadrature"))}
+        d = dict(d)
+        N = np.asarray(d["Xpsi"]).shape[0]
+        r = len(out["params"])
+        dd = {"Xpsi": np.asarray(d["Xpsi"], float).reshape(N, r, out["p"]),
+              "Zsel": np.asarray(d["Zsel"], float).reshape(r, out["q"]),
+              "y": np.asarray(d["y"], float).reshape(-1),
+              "t": np.asarray(d["t"], float).reshape(-1),
+              "subj": np.asarray(d["subj"], int).reshape(-1)}
+        if d.get("u") is not None:
+            dd["u"] = np.asarray(d["u"], float).reshape(N, -1, np.asarray(d["u"]).shape[-1])
+        if _ode.is_ode(out["kind"]):
+            if T_surv is None or t_quad is None:
+                raise ValueError("ODE markers need the survival arrays")
+            ts, po, pT, pQ = _ode.time_grid(dd["t"], dd["subj"], np.asarray(T_surv, float),
+                                            np.asarray(t_quad, float).reshape(N, -1))
+            dd.update(ts=ts, pos_obs=po, pos_T=pT, pos_Q=pQ)
+        specs.append(out); data.append(dd)
+    return specs, data
+
+
+def _prep_linear(y, X, Z, subj, marker, XS, ZS, XQ, ZQ, N, P, Q, nq):
+    """Linear-marker arrays, or empty ones when every marker is nonlinear."""
+    if X is None or np.size(X) == 0:
+        return (np.zeros(0), np.zeros((0, P)), np.zeros((0, Q)), np.zeros(0, int),
+                np.zeros(0, int), np.zeros((0, N, P)), np.zeros((0, N, Q)),
+                np.zeros((0, N, nq, P)), np.zeros((0, N, nq, Q)))
+    X = np.asarray(X, float).reshape(-1, P); Z = np.asarray(Z, float).reshape(-1, Q)
+    XS = np.asarray(XS, float); C = XS.shape[0] if XS.size else 0
+    return (np.asarray(y, float).reshape(-1), X, Z,
+            np.asarray(subj, int).reshape(-1), np.asarray(marker, int).reshape(-1),
+            XS.reshape(C, N, P), np.asarray(ZS, float).reshape(C, N, Q),
+            np.asarray(XQ, float).reshape(C, N, nq, P), np.asarray(ZQ, float).reshape(C, N, nq, Q))
+
+
+def _map_init(model, model_kwargs, seed, num_chains, jitter=0.05, maxiter=2000):
+    """Posterior mode by L-BFGS in NumPyro's unconstrained space, as the
+    starting point of every chain (plus a small jitter per chain, so R-hat
+    keeps its power). Nonlinear and ODE markers usually need it: a prior draw
+    can start an exponential trajectory far outside the data."""
+    import scipy.optimize
+    from jax.flatten_util import ravel_pytree
+    from numpyro.infer.util import initialize_model
+    info = initialize_model(jax.random.PRNGKey(seed), model, model_kwargs=model_kwargs,
+                            init_strategy=init_to_median(num_samples=15))
+    flat0, unravel = ravel_pytree(info.param_info.z)
+    vg = jax.jit(jax.value_and_grad(lambda f: info.potential_fn(unravel(f))))
+
+    def fun(x):
+        v, g = vg(jnp.asarray(x))
+        v = float(v); g = np.asarray(g, dtype=float)
+        if not np.isfinite(v) or not np.all(np.isfinite(g)):
+            return 1e300, np.zeros_like(g)
+        return v, g
+    x0 = np.asarray(flat0, dtype=float)
+    res = scipy.optimize.minimize(fun, x0, jac=True, method="L-BFGS-B",
+                                  options={"maxiter": int(maxiter)})
+    ok = bool(np.isfinite(res.fun) and res.fun < 1e299)
+    x = np.asarray(res.x, float) if ok else x0
+    rng = np.random.default_rng(seed)
+    pts = [x + jitter * rng.standard_normal(x.shape) for _ in range(max(1, num_chains))]
+    init = (jax.vmap(unravel)(jnp.asarray(np.stack(pts))) if num_chains > 1
+            else unravel(jnp.asarray(pts[0])))
+    return init, {"used": ok, "converged": bool(res.success), "n_iter": int(res.nit),
+                  "neg_log_density": float(res.fun) if ok else None}
+
+
+def _nl_param_corr(raw, specs, data):
+    """Posterior correlations among each subject's parameters psi_i, per
+    nonlinear marker: median and 10%/90% points over subjects, per pair.
+    A strong correlation (in Stein-Fojo often ks with kg under short
+    follow-up) is a ridge INSIDE the trajectory model, which the rotation
+    does not touch."""
+    beta = np.asarray(raw["beta"]); b = np.asarray(raw["b"])
+    out = {}
+    for sp, d in zip(specs, data):
+        bs, p, qs, q = sp["beta_start"], sp["p"], sp["b_start"], sp["q"]
+        psi = np.einsum("nrp,sp->snr", d["Xpsi"], beta[:, bs:bs + p])
+        if q > 0:
+            psi = psi + np.einsum("snq,rq->snr", b[:, :, qs:qs + q], d["Zsel"])
+        r = psi.shape[2]
+        zc = psi - psi.mean(axis=0, keepdims=True)
+        sd = zc.std(axis=0)
+        pairs = {}
+        for i in range(r):
+            for j in range(i + 1, r):
+                ok = (sd[:, i] > 0) & (sd[:, j] > 0)
+                if not ok.any():
+                    continue
+                c = (zc[:, ok, i] * zc[:, ok, j]).mean(axis=0) / (sd[ok, i] * sd[ok, j])
+                pairs["%s~%s" % (sp["params"][i], sp["params"][j])] = {
+                    "median": float(np.median(c)), "q10": float(np.quantile(c, 0.1)),
+                    "q90": float(np.quantile(c, 0.9))}
+        out[sp["name"]] = pairs
+    return out
+
+
 def fit_nuts_multi(y, X, Z, subj, marker, XS, ZS, XQ, ZQ, T_surv, event,
                    t_quad, gk_weights, B_T, B_quad, n_splines, block_sizes,
                    beta_names, sigma_e_names, alpha_names,
                    beta_transform=None, re_transform=None, W_surv=None,
-                   control=None):
+                   control=None, nl_specs=None, nl_data=None, n_beta=None,
+                   sigma_p_names=None):
     """Fit the multi-marker joint model by NUTS; same result layout as
     mcmc_model.fit_nuts() (estimates, se, diagnostics, posterior_samples,
     random_effects, convergence), with every population parameter also
-    stored under its own name in posterior_samples."""
+    stored under its own name in posterior_samples. Nonlinear markers
+    (jmjax 0.6.0) come in through nl_specs / nl_data (see nonlinear.py);
+    n_beta is the total number of fixed effects (needed when every marker
+    is nonlinear and X is NULL)."""
     control = control or {}
-    y = np.asarray(y, dtype=float); X = np.asarray(X, dtype=float)
-    Z = np.asarray(Z, dtype=float)
-    subj = np.asarray(subj, dtype=int).reshape(-1)
-    marker = np.asarray(marker, dtype=int).reshape(-1)
-    XS = np.asarray(XS, dtype=float); ZS = np.asarray(ZS, dtype=float)
-    XQ = np.asarray(XQ, dtype=float); ZQ = np.asarray(ZQ, dtype=float)
     block_sizes = [int(v) for v in np.atleast_1d(block_sizes)]
+    N_sub = int(np.asarray(T_surv).shape[0])
+    nq = int(np.asarray(t_quad).reshape(N_sub, -1).shape[1])
+    nl_specs, nl_data = _prep_nl(nl_specs, nl_data, T_surv, np.asarray(t_quad).reshape(N_sub, -1))
+    P_all = int(n_beta) if n_beta is not None else int(np.asarray(X).shape[1])
+    Q_all = int(sum(block_sizes))
+    y, X, Z, subj, marker, XS, ZS, XQ, ZQ = _prep_linear(
+        y, X, Z, subj, marker, XS, ZS, XQ, ZQ, N_sub, P_all, Q_all, nq)
+    sigma_p_names = [str(v) for v in np.atleast_1d(sigma_p_names)] if sigma_p_names is not None else []
     # str(): numpy string scalars as dict keys do not convert back to R names
     beta_names = [str(v) for v in np.atleast_1d(beta_names)]
     sigma_e_names = [str(v) for v in np.atleast_1d(sigma_e_names)]
     alpha_names = [str(v) for v in np.atleast_1d(alpha_names)]
-    N_sub = int(np.asarray(T_surv).shape[0])
     P, Q, C = X.shape[1], Z.shape[1], XS.shape[0]
-    K = len(block_sizes)
+    K = len(sigma_e_names)
+    if any(sp["cumhaz"] == "ode" for sp in nl_specs):
+        if not (len(nl_specs) == 1 and X.shape[0] == 0
+                and str(control.get("baseline_hazard", "spline")) == "weibull"):
+            raise ValueError("cumhaz = 'ode' (the cumulative hazard as an ODE state) needs a "
+                             "single ODE marker and the Weibull baseline")
     if sum(block_sizes) != Q:
         raise ValueError("block_sizes must sum to ncol(Z)")
     A = np.eye(P) if beta_transform is None else np.asarray(beta_transform, float).reshape(P, P)
     B = np.eye(Q) if re_transform is None else np.asarray(re_transform, float).reshape(Q, Q)
     re_structure = str(control.get("re_structure", "full"))
-    if re_structure not in ("full", "block"):
-        raise ValueError("control$re_structure must be 'full' or 'block'")
+    if re_structure not in ("full", "block", "diagonal"):
+        raise ValueError("control$re_structure must be 'full', 'block' or 'diagonal'")
     baseline_hazard = str(control.get("baseline_hazard", "spline"))
     spline_prior = str(control.get("spline_prior", "independent"))
     center_absorbable = bool(control.get("center_absorbable", False))
@@ -257,7 +434,29 @@ def fit_nuts_multi(y, X, Z, subj, marker, XS, ZS, XQ, ZQ, T_surv, event,
     gen_reflectors = None
     rot_report = None
     if control.get("rotate_absorbable", True) is not False:
-        Qb, info = _absorbable_basis_multi(X, Z, subj, N_sub, XS, ZS, XQ, ZQ)
+        # Linear markers: the joint construction on their own columns (time
+        # grid, Condition (S)). Nonlinear markers: the parameter-level
+        # construction (no grid, no (S)). Stacked marker-specific beta and b
+        # make the absorbable subspace the SUM of the markers' subspaces.
+        nl_cols = set(); nl_qcols = set()
+        for sp in nl_specs:
+            nl_cols |= set(range(sp["beta_start"], sp["beta_start"] + sp["p"]))
+            nl_qcols |= set(range(sp["b_start"], sp["b_start"] + sp["q"]))
+        lc = [j for j in range(P) if j not in nl_cols]
+        lq = [j for j in range(Q) if j not in nl_qcols]
+        info = {"condition_s_residual": 0.0, "n_rejected_s": 0, "dim_ker_M": 0}
+        Qb = None
+        if X.shape[0] > 0 and lc and lq:
+            Qb, info = _absorbable_basis_multi(X[:, lc], Z[:, lq], subj, N_sub,
+                                               XS[..., lc], ZS[..., lq], XQ[..., lc], ZQ[..., lq])
+        nl_k = []
+        for sp, d in zip(nl_specs, nl_data):
+            if sp["q"] == 0:
+                nl_k.append(0); continue
+            Qm, im = _absorbable_basis_param(d["Xpsi"], d["Zsel"])
+            nl_k.append(0 if Qm is None else int(Qm.shape[1]))
+            info["dim_ker_M"] = int(info["dim_ker_M"]) + int(im.get("dim_ker_M", 0))
+            Qb = Qm if Qb is None else (_union_basis([Qb, Qm]) if Qm is not None else Qb)
         if info["condition_s_residual"] > 1e-6:
             warnings.warn(
                 "rotate_absorbable: Condition (S) fails for %d of the %d "
@@ -268,7 +467,10 @@ def fit_nuts_multi(y, X, Z, subj, marker, XS, ZS, XQ, ZQ, T_surv, event,
         if Qb is not None:
             gen_reflectors = _householder_reflectors(Qb)
         rot_report = {
-            "mode": "all_columns_no_sweep", "construction": "joint_multi_marker",
+            "mode": "all_columns_no_sweep",
+            "construction": ("joint_multi_marker" if not nl_specs else
+                             ("parameter_level" if not lc else "joint_multi_marker+parameter_level")),
+            "k_nonlinear": nl_k,
             "applied": gen_reflectors is not None,
             "k": 0 if gen_reflectors is None else int(gen_reflectors.shape[1]),
             "dim_ker_M": int(info["dim_ker_M"]),
@@ -295,7 +497,10 @@ def fit_nuts_multi(y, X, Z, subj, marker, XS, ZS, XQ, ZQ, T_surv, event,
         gamma_prior_sd=float(control.get("gamma_prior_sd", 2.0)),
         spline_penalty_shape=float(control.get("spline_penalty_shape", 5.0)),
         spline_penalty_rate=float(control.get("spline_penalty_rate", 0.5)),
-        gen_reflectors=gen_reflectors, center_absorbable=center_absorbable)
+        gen_reflectors=gen_reflectors, center_absorbable=center_absorbable,
+        nl_specs=nl_specs, n_markers=K,
+        sigma_e_hn_scale=_opt("sigma_e_hn_scale"), sigma_b_hn_scale=_opt("sigma_b_hn_scale"),
+        n_sigma_p=len(sigma_p_names))
 
     dense_blocks = []
     if gen_reflectors is not None and control.get("dense_mass_generator_beta", True) is not False:
@@ -322,7 +527,19 @@ def fit_nuts_multi(y, X, Z, subj, marker, XS, ZS, XQ, ZQ, T_surv, event,
         gk_weights=jnp.asarray(np.asarray(gk_weights, float).reshape(-1)),
         B_T=jnp.asarray(np.asarray(B_T, float)), B_quad=jnp.asarray(np.asarray(B_quad, float)),
         N_sub=N_sub,
-        W_surv=None if W_surv is None else jnp.asarray(np.asarray(W_surv, float)))
+        W_surv=None if W_surv is None else jnp.asarray(np.asarray(W_surv, float)),
+        nl_data=[{k: jnp.asarray(v) for k, v in d.items()} for d in nl_data] or None)
+
+    seed = int(control.get("seed", 2026))
+    nc = int(control.get("num_chains", 1))
+    init_mode = str(control.get("init", "map" if nl_specs else "median"))
+    init_params, init_report = None, None
+    if init_mode == "map":
+        try:
+            init_params, init_report = _map_init(model, model_kwargs, seed, nc,
+                                                 jitter=float(control.get("init_jitter", 0.05)))
+        except Exception as e:                      # fall back to the default start
+            init_params, init_report = None, {"used": False, "error": str(e)}
 
     mcmc = MCMC(NUTS(model, **nuts_kwargs),
                 num_warmup=int(control.get("num_warmup", 500)),
@@ -330,8 +547,8 @@ def fit_nuts_multi(y, X, Z, subj, marker, XS, ZS, XQ, ZQ, T_surv, event,
                 num_chains=int(control.get("num_chains", 1)),
                 progress_bar=bool(control.get("progress_bar", False)))
     start = time.perf_counter()
-    mcmc.run(jax.random.PRNGKey(int(control.get("seed", 2026))),
-             extra_fields=("num_steps", "diverging"), **model_kwargs)
+    mcmc.run(jax.random.PRNGKey(seed), extra_fields=("num_steps", "diverging"),
+             init_params=init_params, **model_kwargs)
     jax.block_until_ready(mcmc.get_samples())
     elapsed = time.perf_counter() - start
 
@@ -344,10 +561,11 @@ def fit_nuts_multi(y, X, Z, subj, marker, XS, ZS, XQ, ZQ, T_surv, event,
         mean_steps = max_steps = None
         n_div = div_rate = None
 
-    nc = int(control.get("num_chains", 1))
     raw = {k: np.asarray(v) for k, v in mcmc.get_samples(group_by_chain=False).items()}
     block_mode = re_structure == "block"
     tr = _transform_draws(raw, A, B, block_mode, block_sizes)
+    if re_structure == "diagonal":
+        tr["pairs"] = []
 
     # ---- every population parameter under its own name ---------------
     named = {}
@@ -356,6 +574,10 @@ def fit_nuts_multi(y, X, Z, subj, marker, XS, ZS, XQ, ZQ, T_surv, event,
     se_arr = np.asarray(raw["sigma_e"]).reshape(len(raw["sigma_e"]), -1)
     for k, nm in enumerate(sigma_e_names):
         named[nm] = se_arr[:, k]
+    if "sigma_p" in raw:
+        sp_arr = np.asarray(raw["sigma_p"]).reshape(len(raw["sigma_p"]), -1)
+        for k, nm in enumerate(sigma_p_names):
+            named[nm] = sp_arr[:, k]
     al = np.asarray(raw["alpha"]).reshape(len(raw["alpha"]), -1)
     for c, nm in enumerate(alpha_names):
         named[nm] = al[:, c]
@@ -421,6 +643,11 @@ def fit_nuts_multi(y, X, Z, subj, marker, XS, ZS, XQ, ZQ, T_surv, event,
                         "sampling_time_sec": elapsed, "mean_num_steps": mean_steps,
                         "max_num_steps": max_steps, "n_divergences": n_div,
                         "divergence_rate": div_rate, "warm_start": None,
+                        "init": init_report,
+                        "ode_failures_at_draws": {sp["name"]: int(np.asarray(raw["ode_fail_%d" % j]).sum())
+                                                  for j, sp in enumerate(nl_specs)
+                                                  if "ode_fail_%d" % j in raw} or None,
+                        "nl_param_corr": _nl_param_corr(raw, nl_specs, nl_data) if nl_specs else None,
                         "num_devices": int(jax.local_device_count()),
                         "chain_method": ("parallel" if jax.local_device_count() >= nc
                                          else "sequential"),
@@ -493,3 +720,122 @@ def evaluate_log_density_multi(y, X, Z, subj, marker, XS, ZS, XQ, ZQ, T_surv,
               B_quad=jnp.asarray(np.asarray(B_quad, float)), N_sub=N_sub)
     ld, _ = log_density(model, (), kw, params)
     return float(ld)
+
+
+def evaluate_backend(backend_data, params, gen_reflectors=None, center_absorbable=False,
+                     likelihood_only=False, grad_wrt=None):
+    """Log density of the model fit_nuts_multi() builds from backend_data
+    (fit$backend_data with control$return_backend_data = TRUE), at one point.
+
+    params: beta, sigma_e, alpha, sigma_b, L_corr (full Q x Q factor;
+    block structure is taken from control$re_structure), b_std [N, Q], and
+    as the model needs them W (spline) or log_lambda0 / log_shape (Weibull),
+    gamma, sigma_p. With gen_reflectors, b_std is mapped to the rotated
+    coordinates (and to W = U L' with center_absorbable). likelihood_only
+    sums only the likelihood factors (longitudinal and survival), leaving
+    out every prior: the quantity that must be exactly invariant along the
+    absorbable directions. grad_wrt names one parameter (e.g. "beta"); then
+    the result is (log density, its gradient with respect to that parameter
+    by JAX autodiff, through the ODE solver for ODE markers).
+    """
+    from numpyro import handlers
+    from numpyro.infer.util import log_density
+    bd = dict(backend_data)
+    control = dict(bd.get("control") or {})
+    block_sizes = [int(v) for v in np.atleast_1d(bd["block_sizes"])]
+    N = int(np.asarray(bd["T_surv"]).shape[0])
+    t_quad = np.asarray(bd["t_quad"], float).reshape(N, -1)
+    nl_specs, nl_data = _prep_nl(bd.get("nl_specs"), bd.get("nl_data"), bd["T_surv"], t_quad)
+    nq = t_quad.shape[1]
+    P = int(bd["n_beta"]) if bd.get("n_beta") is not None else int(np.asarray(bd["X"]).shape[1])
+    Q = int(sum(block_sizes))
+    y, X, Z, subj, marker, XS, ZS, XQ, ZQ = _prep_linear(
+        bd.get("y"), bd.get("X"), bd.get("Z"), bd.get("subj"), bd.get("marker"),
+        bd.get("XS"), bd.get("ZS"), bd.get("XQ"), bd.get("ZQ"), N, P, Q, nq)
+    sigma_e_names = [str(v) for v in np.atleast_1d(bd["sigma_e_names"])]
+    sp_names = bd.get("sigma_p_names")
+    n_sp = 0 if sp_names is None else len(np.atleast_1d(sp_names))
+    re_structure = str(control.get("re_structure", "full"))
+    model = build_model_multi(
+        P, Q, int(bd["n_splines"]), block_sizes,
+        baseline_hazard=str(control.get("baseline_hazard", "spline")),
+        spline_prior="independent", re_structure=re_structure,
+        gen_reflectors=gen_reflectors, center_absorbable=bool(center_absorbable),
+        nl_specs=nl_specs, n_markers=len(sigma_e_names), n_sigma_p=n_sp)
+    pr = {k: jnp.asarray(np.asarray(v, float)) for k, v in dict(params).items()
+          if k not in ("b_std", "L_corr")}
+    Lc = np.asarray(params["L_corr"], float).reshape(Q, Q)
+    if re_structure == "block":
+        start = 0
+        for k, s_ in enumerate(block_sizes):
+            if s_ >= 2:
+                pr["L_corr_%d" % k] = jnp.asarray(Lc[start:start + s_, start:start + s_])
+            start += s_
+    elif re_structure != "diagonal":
+        pr["L_corr"] = jnp.asarray(Lc)
+    for k in ("sigma_e", "alpha", "sigma_b", "sigma_p", "gamma"):
+        if k in pr:
+            pr[k] = jnp.atleast_1d(pr[k])
+    Bs = np.asarray(params["b_std"], float).reshape(N, Q)
+    if gen_reflectors is None:
+        pr["b_std"] = jnp.asarray(Bs)
+    else:
+        Vg = np.asarray(gen_reflectors, float); kg = int(Vg.shape[1])
+        UV = _apply_reflectors(Vg, Bs, transpose=True)
+        if center_absorbable:
+            Lfull = np.asarray(params["sigma_b"], float).reshape(-1)[:, None] * Lc
+            pr["b_gen_W"] = jnp.asarray(UV[:kg] @ Lfull.T)
+        else:
+            pr["b_gen_U"] = jnp.asarray(UV[:kg])
+        pr["b_gen_V"] = jnp.asarray(UV[kg:])
+    W_surv = bd.get("W_surv")
+    kw = dict(y=jnp.asarray(y), X=jnp.asarray(X), Z=jnp.asarray(Z), subj=jnp.asarray(subj),
+              marker=jnp.asarray(marker), XS=jnp.asarray(XS), ZS=jnp.asarray(ZS),
+              XQ=jnp.asarray(XQ), ZQ=jnp.asarray(ZQ),
+              T_surv=jnp.asarray(np.asarray(bd["T_surv"], float)),
+              event=jnp.asarray(np.asarray(bd["event"], float)),
+              t_quad=jnp.asarray(t_quad),
+              gk_weights=jnp.asarray(np.asarray(bd["gk_weights"], float).reshape(-1)),
+              B_T=jnp.asarray(np.asarray(bd["B_T"], float)),
+              B_quad=jnp.asarray(np.asarray(bd["B_quad"], float)), N_sub=N,
+              W_surv=None if W_surv is None else jnp.asarray(np.asarray(W_surv, float)),
+              nl_data=[{k: jnp.asarray(v) for k, v in d.items()} for d in nl_data] or None)
+    def total(prm):
+        if not likelihood_only:
+            return log_density(model, (), kw, prm)[0]
+        tr = handlers.trace(handlers.seed(handlers.substitute(model, data=prm),
+                                          rng_seed=0)).get_trace(**kw)
+        tot = 0.0
+        for name, site in tr.items():
+            if site["type"] == "sample" and (name in ("y_obs", "surv_log_prob")
+                                             or name.startswith("nl_obs_")):
+                tot = tot + jnp.sum(site["fn"].log_prob(site["value"]))
+        return tot
+    if grad_wrt is None:
+        return float(total(pr))
+    key = str(grad_wrt)
+    v, g = jax.value_and_grad(lambda x: total({**pr, key: x}))(pr[key])
+    return float(v), np.asarray(g, dtype=float)
+
+
+def absorbable_generators(backend_data):
+    """The absorbable generators (d, Delta) of a fit's design, in the stacked
+    (beta, b) coordinates: linear markers from the joint construction,
+    nonlinear markers from the parameter-level one. For the invariance
+    tests."""
+    bd = dict(backend_data)
+    N0 = int(np.asarray(bd["T_surv"]).shape[0])
+    nl_specs, nl_data = _prep_nl(bd.get("nl_specs"), bd.get("nl_data"), bd["T_surv"],
+                                 np.asarray(bd["t_quad"], float).reshape(N0, -1))
+    P = int(bd["n_beta"]); Q = int(sum(int(v) for v in np.atleast_1d(bd["block_sizes"])))
+    N = int(np.asarray(bd["T_surv"]).shape[0])
+    gens = []
+    for sp, d in zip(nl_specs, nl_data):
+        if sp["q"] == 0:
+            continue
+        _, info = _absorbable_basis_param(d["Xpsi"], d["Zsel"])
+        for dd, Dl in info["generators"]:
+            dfull = np.zeros(P); dfull[sp["beta_start"]:sp["beta_start"] + sp["p"]] = np.asarray(dd)
+            Dfull = np.zeros((N, Q)); Dfull[:, sp["b_start"]:sp["b_start"] + sp["q"]] = np.asarray(Dl)
+            gens.append({"d": dfull, "Delta": Dfull})
+    return gens

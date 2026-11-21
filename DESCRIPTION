@@ -21,7 +21,9 @@ BugReports: https://github.com/jmjaxmaintainer-jpg/jmjax/issues
 Encoding: UTF-8
 Language: en-US
 SystemRequirements: Python (>= 3.9) with jax (0.4.30), jaxlib (0.4.30),
-    numpyro (0.15.0), numpy (1.26.4) and scipy (1.13.0). Call
+    numpyro (0.15.0), numpy (1.26.4) and scipy (1.13.0); for ODE markers
+    also diffrax (0.6.1), equinox (0.11.10), lineax (0.0.7), optimistix
+    (0.0.10), jaxtyping (0.2.36) and typeguard (2.13.3). Call
     jmjax::jmjax_setup() once to create a dedicated 'r-jmjax' virtualenv
     with these pinned versions, or point reticulate at an existing
     environment that already has them.

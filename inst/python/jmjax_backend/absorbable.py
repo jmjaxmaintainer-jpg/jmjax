@@ -662,3 +662,72 @@ def _absorbable_basis_multi(X, Z, subj, N_sub, XS, ZS, XQ, ZQ):
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", RuntimeWarning)
         return _absorbable_basis_joint(Xp, Zp, n_obs, extra_pairs=extra)
+
+
+# ---------------------------------------------------------------------------
+# Nonlinear and ODE markers (jmjax 0.6.0): absorbable directions at the
+# parameter level.
+# ---------------------------------------------------------------------------
+def _absorbable_basis_param(Xpsi, Z, tol=1e-8, verify_tol=1e-9):
+    """Absorbable subspace of a parameter model psi_i = X_i beta + Z b_i.
+
+    For markers whose trajectory is a nonlinear function of subject
+    parameters, m_i(t) = f(t; g(psi_i)), the likelihood depends on
+    (beta, B) only through psi_1..psi_N (Assumption P of the Milestone 2
+    theory note). A shift beta -> beta + d, b_i -> b_i + delta_i is then
+    exactly invariant whenever
+        (P)  X_i d + Z delta_i = 0      for every i,
+    whatever f, g, the ODE or the association. With Z of full column rank
+    this is the joint construction (_absorbable_basis_joint) with the r
+    parameter rows of each subject as its "observation rows" and no
+    survival arrays: no time grid and no Condition (S). d is a witness iff
+    d is in ker M, M stacking (I - Z Z^+) X_i, and delta_i(d) = -Z^+ X_i d.
+
+    Arguments: Xpsi [N, r, p] (row k of X_i holds the subject-level
+    covariates of parameter k, zero outside that parameter's coefficients;
+    a coefficient shared by two parameters is one column nonzero in two
+    rows), Z [r, q] (a selection matrix: parameter k carries random effect
+    j iff Z[k, j] = 1; a parameter without one has a zero row).
+
+    Returns (Q, info) like _absorbable_basis_joint, with info["construction"]
+    = "parameter_level" and info["max_violation"], the largest relative
+    |X_i d + Z delta_i| over the returned generators (checked here again,
+    independently of the joint construction's own check).
+    """
+    X = np.asarray(Xpsi, dtype=float)
+    Zs = np.asarray(Z, dtype=float)
+    info = {"construction": "parameter_level", "dim_ker_M": 0, "k": 0,
+            "generators": [], "max_violation": 0.0}
+    if X.ndim != 3 or Zs.ndim != 2 or X.shape[1] != Zs.shape[0]:
+        raise ValueError("Xpsi must be [N, r, p] and Z [r, q] with matching r")
+    N, r, p = X.shape
+    q = Zs.shape[1]
+    if q == 0 or N < 2:
+        return None, info
+    if np.linalg.matrix_rank(Zs) < q:
+        raise ValueError("Z must have full column rank (each random effect on "
+                         "its own parameter combination)")
+    Zl = np.broadcast_to(Zs, (N, r, q)).copy()
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        Q, jinfo = _absorbable_basis_joint(X, Zl, np.full(N, r), tol=tol)
+    info.update({k: v for k, v in jinfo.items() if k in
+                 ("dim_ker_M", "n_witnesses", "k", "n_rejected_verify", "generators")})
+    worst = 0.0
+    for d, Delta in info["generators"]:
+        R = X @ np.asarray(d) + np.asarray(Delta) @ Zs.T              # [N, r]
+        scale = max(1.0, float(np.abs(X @ np.asarray(d)).max()))
+        worst = max(worst, float(np.abs(R).max()) / scale)
+    info["max_violation"] = worst
+    # Several markers: the stacked subspace is the sum of the markers' own
+    # subspaces (block-diagonal X and Z, marker-specific beta and b), so
+    # combine per-marker bases with _union_basis(), whichever construction
+    # gave each.
+    if worst > verify_tol:
+        warnings.warn("parameter-level basis: a generator violates (P) by %.2e; "
+                      "not rotating" % worst, RuntimeWarning, stacklevel=2)
+        return None, info
+    if Q is not None:
+        info["k"] = int(Q.shape[1])
+    return Q, info
+

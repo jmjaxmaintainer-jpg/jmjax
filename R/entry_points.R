@@ -126,6 +126,10 @@ jm_mle <- function(long_formula, surv_formula, data_long, data_surv,
                    functional_forms = NULL, init_theta = NULL,
                    control = list(), marker_var = NULL) {
   baseline <- match.arg(baseline)
+  if (.jmjax_is_nl(long_formula) ||
+      (.jmjax_is_multi(long_formula) && any(vapply(long_formula, .jmjax_is_nl, logical(1))))) {
+    stop("nonlinear markers (nl_marker()) are fitted by jm_bayes() only.", call. = FALSE)
+  }
   if (.jmjax_is_multi(long_formula) && length(long_formula) >= 2L) {
     stop("jm_mle() fits one longitudinal marker; for several, use jm_bayes() ",
          "(the Bayesian fit supports any number of markers).", call. = FALSE)

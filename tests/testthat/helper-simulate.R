@@ -449,3 +449,77 @@ simulate_joint_data_2m <- function(n = 300, seed = 1,
        truth = list(beta1 = beta1, beta2 = beta2, sd_b = sd_b, corr = corr,
                     sigma_e = sigma_e, alpha = alpha))
 }
+
+# Stein-Fojo tumor size with overall survival (jmjax 0.6.0). Time in years
+# since the start of treatment; scans every `scan_every` years until death
+# or censoring; psi = (log bsld, log ks, log kg) with an arm effect on ks and
+# kg and independent random effects; proportional error; Weibull hazard with
+# log h(t) = log(shape) + (shape - 1) log t + log_lambda0 + gamma arm +
+# alpha log m(t).
+simulate_sf_os <- function(n = 200, seed = 1, scan_every = 6 / 52, max_time = 3,
+                           beta = c(log(60), 0, 0.4, log(0.3), -0.3),
+                           omega = c(0.3, 0.4, 0.4), sigma = 0.1,
+                           shape = 1.3, log_lambda0 = -2 - 0.6 * log(60),
+                           gamma = -0.2, alpha = 0.6) {
+  set.seed(seed)
+  arm <- stats::rbinom(n, 1, 0.5)
+  b <- matrix(stats::rnorm(n * 3), n) %*% diag(omega)
+  psi <- cbind(beta[1], beta[2] + beta[3] * arm, beta[4] + beta[5] * arm) + b
+  th <- exp(psi)
+  m_fun <- function(t, i) th[i, 1] * (exp(-th[i, 2] * t) + exp(th[i, 3] * t) - 1)
+  grid <- seq(0, max_time * 2, by = 0.005)
+  Tt <- numeric(n)
+  for (i in seq_len(n)) {
+    lh <- log(shape) + (shape - 1) * log(pmax(grid, 1e-8)) + log_lambda0 +
+      gamma * arm[i] + alpha * log(m_fun(grid, i))
+    H <- c(0, cumsum(diff(grid) * (exp(lh[-1]) + exp(lh[-length(lh)])) / 2))
+    e <- -log(stats::runif(1))
+    Tt[i] <- if (H[length(H)] < e) Inf else stats::approx(H, grid, e, ties = "ordered")$y
+  }
+  cens <- pmin(max_time, stats::runif(n, 1, 6))
+  obs <- pmin(Tt, cens); event <- as.integer(Tt <= cens)
+  dl <- do.call(rbind, lapply(seq_len(n), function(i) {
+    t <- seq(0, obs[i], by = scan_every)
+    m <- m_fun(t, i)
+    data.frame(id = i, time = t, sld = m + stats::rnorm(length(t), 0, sigma * m))
+  }))
+  list(data_long = dl, data_surv = data.frame(id = seq_len(n), time = obs, event = event, arm = arm),
+       truth = list(beta = beta, omega = omega, sigma = sigma, shape = shape,
+                    log_lambda0 = log_lambda0, gamma = gamma, alpha = alpha))
+}
+
+# Claret tumor growth inhibition with overall survival (jmjax 0.6.0):
+# log y(t) = log bsld + kg t - kd (1 - exp(-lambda t)) / lambda, random
+# effects on log bsld, log kg, log kd (lambda fixed), an arm effect on kd,
+# proportional error, Weibull hazard linked to log m(t).
+simulate_claret_os <- function(n = 200, seed = 1, scan_every = 6 / 52, max_time = 3,
+                               beta = c(log(60), log(0.4), log(1.5), 0.4, log(1)),
+                               omega = c(0.3, 0.3, 0.3), sigma = 0.1,
+                               shape = 1.3, log_lambda0 = -2 - 0.6 * log(60),
+                               gamma = -0.2, alpha = 0.6) {
+  set.seed(seed)
+  arm <- stats::rbinom(n, 1, 0.5)
+  b <- matrix(stats::rnorm(n * 3), n) %*% diag(omega)
+  psi <- cbind(beta[1], beta[2], beta[3] + beta[4] * arm, beta[5]) + cbind(b, 0)
+  th <- exp(psi)
+  m_fun <- function(t, i) th[i, 1] * exp(th[i, 2] * t - th[i, 3] * (1 - exp(-th[i, 4] * t)) / th[i, 4])
+  grid <- seq(0, max_time * 2, by = 0.005)
+  Tt <- numeric(n)
+  for (i in seq_len(n)) {
+    lh <- log(shape) + (shape - 1) * log(pmax(grid, 1e-8)) + log_lambda0 +
+      gamma * arm[i] + alpha * log(m_fun(grid, i))
+    H <- c(0, cumsum(diff(grid) * (exp(lh[-1]) + exp(lh[-length(lh)])) / 2))
+    e <- -log(stats::runif(1))
+    Tt[i] <- if (H[length(H)] < e) Inf else stats::approx(H, grid, e, ties = "ordered")$y
+  }
+  cens <- pmin(max_time, stats::runif(n, 1, 6))
+  obs <- pmin(Tt, cens); event <- as.integer(Tt <= cens)
+  dl <- do.call(rbind, lapply(seq_len(n), function(i) {
+    t <- seq(0, obs[i], by = scan_every)
+    m <- m_fun(t, i)
+    data.frame(id = i, time = t, sld = m + stats::rnorm(length(t), 0, sigma * m))
+  }))
+  list(data_long = dl, data_surv = data.frame(id = seq_len(n), time = obs, event = event, arm = arm),
+       truth = list(beta = beta, omega = omega, sigma = sigma, shape = shape,
+                    log_lambda0 = log_lambda0, gamma = gamma, alpha = alpha))
+}
