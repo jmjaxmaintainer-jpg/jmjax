@@ -95,6 +95,21 @@ reports each subject's posterior parameter correlations in
   \code{alpha_<marker>_<form>}.
 }
 
+\section{Random effects}{
+
+  The random effects of all markers are stacked with a full covariance
+  (LKJ prior) by default; \code{control$re_structure = "diagonal"} makes
+  them independent, as in \pkg{jmpost}. \code{control$re_sd_by = "arm"}
+  (a column of \code{data_surv}) gives the random effects of nonlinear
+  markers a separate SD in each group, with a common correlation; restrict
+  it with \code{list(var = "arm", effects = c("sld:ks", "sld:kg"))}. The
+  extra SDs are reported as \code{sigma_b<j>_<level>} (\code{sigma_b<j>}
+  is the first level's). The rotation stays exact, and its basis is
+  extended by the group indicators so that it still contains every
+  standardized absorbable shift (unchanged when the grouping variable is
+  itself a covariate of the parameters).
+}
+
 \section{Priors and initialization}{
 
   Weakly informative, on the parameters' model scale: for an \code{exp}

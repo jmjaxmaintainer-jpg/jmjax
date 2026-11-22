@@ -277,3 +277,34 @@ test_that("Claret ODE with overall survival: recovery", {
   within("alpha_sld_log_value", tr$alpha); within("sigma_e_sld", tr$sigma)
   expect_lt(max(unlist(fit$diagnostics$rhat), na.rm = TRUE), 1.05)
 })
+
+# ---- random-effect SDs by group (jmpost's per-arm omegas) ---------------------
+test_that("re_sd_by: per-arm SDs, exact rotation, basis extended only when needed", {
+  skip_if_no_backend()
+  if (!identical(jmjax:::.backend_precision(), "float64")) skip("needs the float64 backend")
+  be <- jmjax:::.get_backend()
+  sim <- simulate_sf_os(n = 50, seed = 13)
+  sim$data_surv$site <- rep(c("a", "b", "c"), length.out = 50)
+  ctl <- function(...) nl_ctrl(num_warmup = 10, num_samples = 10, re_structure = "diagonal", ...)
+  f1 <- sf_fit(sim, control = ctl(re_sd_by = list(var = "arm", effects = c("sld:ks", "sld:kg")),
+                                  return_backend_data = TRUE))
+  nm <- names(f1$estimates)
+  expect_true(all(c("sigma_b1", "sigma_b2", "sigma_b1_1", "sigma_b2_1") %in% nm))
+  expect_false("sigma_b0_1" %in% nm)
+  expect_identical(as.integer(f1$convergence$orthogonalize$rotation$k), 2L)  # arm is in A
+  f2 <- sf_fit(sim, control = ctl(re_sd_by = "site"))
+  expect_identical(as.integer(f2$convergence$orthogonalize$rotation$k), 6L)  # span{1,arm} x 3 sites
+  expect_true(all(c("sigma_b0_b", "sigma_b2_c") %in% names(f2$estimates)))
+  expect_error(sf_fit(sim, control = ctl(re_sd_by = "nope")), "not a column")
+
+  # exactness with group SDs: rotated vs unrotated log density
+  bd <- f1$backend_data
+  Qb <- reticulate::py_get_attr(be$multi_model, "_absorbable_basis_param")(
+    bd$nl_data[[1]]$Xpsi, bd$nl_data[[1]]$Zsel)[[1]]
+  V <- reticulate::py_get_attr(be$multi_model, "_householder_reflectors")(Qb)
+  p0 <- c(ode_base(50), list(sigma_b_grp = matrix(c(0.6, 0.2), 1, 2)))
+  p0$L_corr <- diag(3)
+  ld0 <- be$multi_model$evaluate_backend(bd, p0)
+  ld1 <- be$multi_model$evaluate_backend(bd, p0, gen_reflectors = V)
+  expect_lt(abs(ld0 - ld1), 1e-10 * max(1, abs(ld0)))
+})

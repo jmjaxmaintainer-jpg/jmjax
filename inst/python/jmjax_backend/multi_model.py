@@ -89,7 +89,8 @@ def build_model_multi(P, Q, n_splines, block_sizes, baseline_hazard="spline",
                       gamma_prior_sd=2.0, spline_penalty_shape=5.0,
                       spline_penalty_rate=0.5, gen_reflectors=None,
                       center_absorbable=False, nl_specs=None, n_markers=None,
-                      sigma_e_hn_scale=None, sigma_b_hn_scale=None, n_sigma_p=0):
+                      sigma_e_hn_scale=None, sigma_b_hn_scale=None, n_sigma_p=0,
+                      n_groups=1, group_cols=None):
     """Return the NumPyro model for the markers: linear ones through the flat
     arrays (X, Z, ...), nonlinear ones (jmjax 0.6.0) through nl_specs
     (static, one dict per marker) and the model argument nl_data."""
@@ -97,8 +98,11 @@ def build_model_multi(P, Q, n_splines, block_sizes, baseline_hazard="spline",
     K = int(n_markers) if n_markers is not None else len(block_sizes)
     C_nl = int(sum(len(sp["forms"]) for sp in nl_specs))
 
+    gcols = [int(v) for v in (group_cols or [])]
+    G = int(n_groups)
+
     def model(y, X, Z, subj, marker, XS, ZS, XQ, ZQ, T_surv, event, t_quad,
-              gk_weights, B_T, B_quad, N_sub, W_surv=None, nl_data=None):
+              gk_weights, B_T, B_quad, N_sub, W_surv=None, nl_data=None, re_group=None):
         C_lin = XS.shape[0]
         C = C_lin + C_nl
         # ---- fixed effects, residual SDs, association -----------------
@@ -175,6 +179,20 @@ def build_model_multi(P, Q, n_splines, block_sizes, baseline_hazard="spline",
         else:
             L_corr = numpyro.sample("L_corr", dist.LKJCholesky(Q, concentration=lkj_concentration))
         L = sigma_b[:, None] * L_corr
+        S_rows = None
+        if G > 1:
+            # Random-effect SDs that differ between subject groups (jmpost's
+            # per-arm omegas): sigma_b is group 0's; sigma_b_grp holds the
+            # other groups' SDs of the grouped columns. b_i = diag(S_g(i))
+            # L_corr b_std_i, a common correlation. Exact under the rotation
+            # (b_std rows stay iid N(0, I)); Lemma 1 needs the basis
+            # extended by the group indicators (fit_nuts_multi does that).
+            hn = 2.0 if sigma_b_hn_scale is None else jnp.asarray(sigma_b_hn_scale)[jnp.asarray(gcols)]
+            sb_g = numpyro.sample("sigma_b_grp", dist.HalfNormal(hn).expand([G - 1, len(gcols)])
+                                  .to_event(2))
+            S = jnp.tile(sigma_b[None, :], (G, 1))
+            S = S.at[1:, jnp.asarray(gcols)].set(sb_g)
+            S_rows = S[re_group]                                  # [N, Q]
         if gen_reflectors is not None and center_absorbable:
             # b = H [W; V L'], W rows ~ N(0, L L') (centred), V iid N(0, 1)
             Vh = jnp.asarray(gen_reflectors)
@@ -192,10 +210,12 @@ def build_model_multi(P, Q, n_splines, block_sizes, baseline_hazard="spline",
             Vr = numpyro.sample("b_gen_V", dist.Normal(0.0, 1.0)
                                 .expand([int(gen_reflectors.shape[0]) - kg, Q]).to_event(2))
             b_std = _apply_reflectors(Vh, jnp.concatenate([U, Vr], axis=0))
-            b = numpyro.deterministic("b", b_std @ L.T)
+            b = numpyro.deterministic("b", b_std @ L.T if S_rows is None
+                                      else (b_std @ L_corr.T) * S_rows)
         else:
             b_std = numpyro.sample("b_std", dist.Normal(0.0, 1.0).expand([N_sub, Q]).to_event(2))
-            b = numpyro.deterministic("b", b_std @ L.T)
+            b = numpyro.deterministic("b", b_std @ L.T if S_rows is None
+                                      else (b_std @ L_corr.T) * S_rows)
 
         # ---- longitudinal likelihood (flat over linear markers) -------
         if X.shape[0] > 0:
@@ -264,6 +284,10 @@ def _transform_draws(samples, A, B, block_mode, block_sizes):
              if not block_mode or block_of[i] == block_of[j]]
     out["pairs"] = pairs
     return out
+
+
+def center_absorbable_requested(control):
+    return bool(control.get("center_absorbable", False))
 
 
 def _prep_nl(nl_specs, nl_data, T_surv=None, t_quad=None):
@@ -387,7 +411,8 @@ def fit_nuts_multi(y, X, Z, subj, marker, XS, ZS, XQ, ZQ, T_surv, event,
                    beta_names, sigma_e_names, alpha_names,
                    beta_transform=None, re_transform=None, W_surv=None,
                    control=None, nl_specs=None, nl_data=None, n_beta=None,
-                   sigma_p_names=None):
+                   sigma_p_names=None, re_group=None, re_group_cols=None,
+                   re_group_levels=None):
     """Fit the multi-marker joint model by NUTS; same result layout as
     mcmc_model.fit_nuts() (estimates, se, diagnostics, posterior_samples,
     random_effects, convergence), with every population parameter also
@@ -411,6 +436,15 @@ def fit_nuts_multi(y, X, Z, subj, marker, XS, ZS, XQ, ZQ, T_surv, event,
     alpha_names = [str(v) for v in np.atleast_1d(alpha_names)]
     P, Q, C = X.shape[1], Z.shape[1], XS.shape[0]
     K = len(sigma_e_names)
+    G = 1; gcols = []; grp = None
+    if re_group is not None:
+        grp = np.asarray(re_group, int).reshape(-1)
+        G = int(grp.max()) + 1
+        gcols = [int(v) for v in np.atleast_1d(re_group_cols)]
+        levels = [str(v) for v in np.atleast_1d(re_group_levels)]
+        if center_absorbable_requested(control) and G > 1:
+            raise ValueError("center_absorbable is not available with group-specific "
+                             "random-effect SDs")
     if any(sp["cumhaz"] == "ode" for sp in nl_specs):
         if not (len(nl_specs) == 1 and X.shape[0] == 0
                 and str(control.get("baseline_hazard", "spline")) == "weibull"):
@@ -457,6 +491,14 @@ def fit_nuts_multi(y, X, Z, subj, marker, XS, ZS, XQ, ZQ, T_surv, event,
             nl_k.append(0 if Qm is None else int(Qm.shape[1]))
             info["dim_ker_M"] = int(info["dim_ker_M"]) + int(im.get("dim_ker_M", 0))
             Qb = Qm if Qb is None else (_union_basis([Qb, Qm]) if Qm is not None else Qb)
+        if Qb is not None and G > 1:
+            # Lemma 1 with group-specific SDs: the standardized shift of
+            # subject i is delta_i' L_g(i)^{-T}, so its columns lie in the
+            # span of (column of Q) x (group indicator). Unchanged when the
+            # indicators are already in span(Q) (e.g. SDs by arm, with arm a
+            # covariate of the parameters).
+            Qb = _union_basis([Qb[:, [j]] * (grp == g)[:, None]
+                               for j in range(Qb.shape[1]) for g in range(G)])
         if info["condition_s_residual"] > 1e-6:
             warnings.warn(
                 "rotate_absorbable: Condition (S) fails for %d of the %d "
@@ -500,7 +542,7 @@ def fit_nuts_multi(y, X, Z, subj, marker, XS, ZS, XQ, ZQ, T_surv, event,
         gen_reflectors=gen_reflectors, center_absorbable=center_absorbable,
         nl_specs=nl_specs, n_markers=K,
         sigma_e_hn_scale=_opt("sigma_e_hn_scale"), sigma_b_hn_scale=_opt("sigma_b_hn_scale"),
-        n_sigma_p=len(sigma_p_names))
+        n_sigma_p=len(sigma_p_names), n_groups=G, group_cols=gcols)
 
     dense_blocks = []
     if gen_reflectors is not None and control.get("dense_mass_generator_beta", True) is not False:
@@ -528,7 +570,8 @@ def fit_nuts_multi(y, X, Z, subj, marker, XS, ZS, XQ, ZQ, T_surv, event,
         B_T=jnp.asarray(np.asarray(B_T, float)), B_quad=jnp.asarray(np.asarray(B_quad, float)),
         N_sub=N_sub,
         W_surv=None if W_surv is None else jnp.asarray(np.asarray(W_surv, float)),
-        nl_data=[{k: jnp.asarray(v) for k, v in d.items()} for d in nl_data] or None)
+        nl_data=[{k: jnp.asarray(v) for k, v in d.items()} for d in nl_data] or None,
+        re_group=None if grp is None else jnp.asarray(grp))
 
     seed = int(control.get("seed", 2026))
     nc = int(control.get("num_chains", 1))
@@ -594,6 +637,11 @@ def fit_nuts_multi(y, X, Z, subj, marker, XS, ZS, XQ, ZQ, T_surv, event,
             named[nm] = np.asarray(raw[nm]).reshape(-1)
     for i in range(Q):
         named["sigma_b%d" % i] = tr["sigma_b"][:, i]
+    if G > 1 and "sigma_b_grp" in raw:
+        sg = np.asarray(raw["sigma_b_grp"])                      # [S, G-1, n_gc]
+        for gi in range(1, G):
+            for c, col in enumerate(gcols):
+                named["sigma_b%d_%s" % (col, levels[gi])] = sg[:, gi - 1, c]
     for (i, j) in tr["pairs"]:
         named["rho_%d_%d" % (i, j)] = tr["R"][:, i, j]
 
@@ -756,12 +804,16 @@ def evaluate_backend(backend_data, params, gen_reflectors=None, center_absorbabl
     sp_names = bd.get("sigma_p_names")
     n_sp = 0 if sp_names is None else len(np.atleast_1d(sp_names))
     re_structure = str(control.get("re_structure", "full"))
+    grp_ = None if bd.get("re_group") is None else np.asarray(bd["re_group"], int).reshape(-1)
+    G_ = 1 if grp_ is None else int(grp_.max()) + 1
+    gcols_ = [] if grp_ is None else [int(v) for v in np.atleast_1d(bd["re_group_cols"])]
     model = build_model_multi(
         P, Q, int(bd["n_splines"]), block_sizes,
         baseline_hazard=str(control.get("baseline_hazard", "spline")),
         spline_prior="independent", re_structure=re_structure,
         gen_reflectors=gen_reflectors, center_absorbable=bool(center_absorbable),
-        nl_specs=nl_specs, n_markers=len(sigma_e_names), n_sigma_p=n_sp)
+        nl_specs=nl_specs, n_markers=len(sigma_e_names), n_sigma_p=n_sp,
+        n_groups=G_, group_cols=gcols_)
     pr = {k: jnp.asarray(np.asarray(v, float)) for k, v in dict(params).items()
           if k not in ("b_std", "L_corr")}
     Lc = np.asarray(params["L_corr"], float).reshape(Q, Q)
@@ -799,7 +851,9 @@ def evaluate_backend(backend_data, params, gen_reflectors=None, center_absorbabl
               B_T=jnp.asarray(np.asarray(bd["B_T"], float)),
               B_quad=jnp.asarray(np.asarray(bd["B_quad"], float)), N_sub=N,
               W_surv=None if W_surv is None else jnp.asarray(np.asarray(W_surv, float)),
-              nl_data=[{k: jnp.asarray(v) for k, v in d.items()} for d in nl_data] or None)
+              nl_data=[{k: jnp.asarray(v) for k, v in d.items()} for d in nl_data] or None,
+              re_group=None if grp_ is None else jnp.asarray(grp_))
+
     def total(prm):
         if not likelihood_only:
             return log_density(model, (), kw, prm)[0]

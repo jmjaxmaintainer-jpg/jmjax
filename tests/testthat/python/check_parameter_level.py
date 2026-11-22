@@ -244,5 +244,27 @@ ok &= report(f"7. linear + Stein-Fojo markers: k = {Qu.shape[1]} (span{{1, age, 
              f"Lemma 1 leak {leak7:.1e}",
              Qu.shape[1] == 3 and same_span(Qu, expect) and leak7 < 1e-10)
 
+# 8. Random-effect SDs that differ by subject group (jmpost: by arm). The
+#    standardized shift of subject i is delta_i' L_g(i)^{-T}: Lemma 1 holds
+#    for span(Q) when the group indicators lie in it (groups = arm), and for
+#    the basis extended by the indicators otherwise (groups = study).
+study = rng.integers(0, 3, N)
+def leak_g(Q, groups, gens):
+    w = 0.0
+    for _ in range(20):
+        Ls = {g: np.linalg.cholesky((lambda A: A @ A.T + 0.1 * np.eye(3))(rng.normal(size=(3, 3))))
+              for g in np.unique(groups)}
+        for d, D in gens:
+            S = np.array([np.asarray(D)[i] @ np.linalg.inv(Ls[groups[i]].T) for i in range(N)])
+            w = max(w, np.linalg.norm(S - Q @ (Q.T @ S)))
+    return w
+l_arm = leak_g(Q1, arm.astype(int), g1)
+l_study = leak_g(Q1, study, g1)
+Qx = union_basis([Q1[:, [j]] * (study == g)[:, None] for j in range(Q1.shape[1]) for g in range(3)])
+l_ext = leak_g(Qx, study, g1)
+ok &= report(f"8. SDs by group: by arm leak {l_arm:.1e}; by study {l_study:.1e} with span(Q), "
+             f"{l_ext:.1e} with the extended basis (k = {Qx.shape[1]})",
+             l_arm < 1e-10 and l_study > 1e-3 and l_ext < 1e-10 and Qx.shape[1] == 6)
+
 print("ALL PASS" if ok else "SOME CHECKS FAILED")
 raise SystemExit(0 if ok else 1)

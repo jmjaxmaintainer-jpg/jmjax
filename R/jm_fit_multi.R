@@ -430,6 +430,29 @@
   ctl_py$re_structure <- control$re_structure %||% "full"
   ctl_py$lkj_concentration <- control$lkj_concentration %||% 3.0
 
+  # Random-effect SDs by subject group (jmpost's per-arm omegas), for the
+  # random effects of nonlinear markers: control$re_sd_by = "arm", or
+  # list(var = "arm", effects = c("sld:ks", "sld:kg")).
+  re_group <- NULL; re_group_cols <- NULL; re_group_levels <- NULL
+  if (!is.null(control$re_sd_by)) {
+    rs <- control$re_sd_by
+    if (is.character(rs)) rs <- list(var = rs[1])
+    if (!rs$var %in% names(dsurv_ord))
+      stop("control$re_sd_by: '", rs$var, "' is not a column of data_surv.", call. = FALSE)
+    nl_re <- re_names[rep(is_nl, q)]
+    eff <- rs$effects %||% nl_re
+    if (!length(eff) || !all(eff %in% nl_re))
+      stop("control$re_sd_by applies to random effects of nonlinear markers (",
+           paste(nl_re, collapse = ", "), ").", call. = FALSE)
+    fg <- factor(dsurv_ord[[rs$var]])
+    if (anyNA(fg)) stop("control$re_sd_by: '", rs$var, "' has missing values.", call. = FALSE)
+    if (nlevels(fg) >= 2L) {
+      re_group <- as.integer(fg) - 1L
+      re_group_cols <- match(eff, re_names) - 1L
+      re_group_levels <- levels(fg)
+    }
+  }
+
   backend <- .get_backend()
   no_lin <- !any(!is_nl)
   args <- list(y = if (no_lin) NULL else yf, X = if (no_lin) NULL else Xf,
@@ -446,7 +469,9 @@
                beta_transform = A_all, re_transform = B_all, W_surv = W_surv,
                control = ctl_py, nl_specs = if (length(nl_specs)) nl_specs else NULL,
                nl_data = if (length(nl_data)) nl_data else NULL, n_beta = as.integer(P),
-               sigma_p_names = if (length(sigma_p_names)) sigma_p_names else NULL)
+               sigma_p_names = if (length(sigma_p_names)) sigma_p_names else NULL,
+               re_group = re_group, re_group_cols = re_group_cols,
+               re_group_levels = re_group_levels)
   res <- do.call(backend$multi_model$fit_nuts_multi, args)
 
   cv <- res$convergence
@@ -479,6 +504,8 @@
         long_formula = long_formula, random_formula = random_formula,
         surv_formula = surv_formula, re_names = re_names,
         re_structure = ctl_py$re_structure,
+        re_sd_by = if (is.null(re_group)) NULL else
+          list(levels = re_group_levels, effects = re_names[re_group_cols + 1L]),
         beta_map = data.frame(
           name = beta_names,
           marker = rep(markers, p),
