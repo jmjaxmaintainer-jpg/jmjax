@@ -50,7 +50,9 @@ WARMUP   <- .envi("BM_WARMUP", 2000L)
 SAMPLES  <- .envi("BM_SAMPLES", 4000L)     # per chain, first attempt
 JB_KEEP  <- .envi("BM_JB_KEEP", 12000L)    # JMbayes2 kept iterations per chain, first attempt
 JB_BURN  <- .envi("BM_JB_BURN", 4000L)
-MAX_DBL  <- .envi("BM_MAX_DOUBLINGS", 2L)  # up to 4x the first attempt's draws
+.envi0 <- function(nm, d) { v <- suppressWarnings(as.integer(Sys.getenv(nm, "")))
+  if (length(v) == 1L && is.finite(v) && v >= 0) v else d }
+MAX_DBL  <- .envi0("BM_MAX_DOUBLINGS", 2L) # up to 4x the first attempt's draws (0 allowed)
 RHAT_MAX <- as.numeric(Sys.getenv("BM_RHAT_MAX", "1.01"))
 ESS_MIN  <- as.numeric(Sys.getenv("BM_ESS_MIN", "400"))
 

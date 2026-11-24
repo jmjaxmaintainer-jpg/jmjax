@@ -24,8 +24,21 @@
 #   beta_ks_0 + beta_ks_1, a fixed linear map; ESS is computed on the cell
 #   means for both. Priors are each package's defaults (not identical).
 #
-# ARMS: R jmjax rotated (default) | A jmjax unrotated | P jmpost default
-#       (non-centred) | PC jmpost centred.
+# ARMS: R jmjax rotated (default) | A jmjax unrotated |
+#   AD  jmjax unrotated with a dense mass on beta only (is the gain the
+#       rotation or dense adaptation?)
+#   P   jmpost, all defaults (non-centred)       } BM_REPS_DEFAULT (5) replicates:
+#   PC  jmpost defaults, centred                 } they did not converge in the trial
+#   PM  jmpost non-centred, priors MATCHED to jmjax's defaults, inits at the
+#       prior centres (jmpost.prior_shrinkage = 0.9)
+#   PCM the same, centred
+# jmpost's default priors are fixed numbers (Weibull lambda and gamma
+# Gamma(2, 0.5), mean 4; link N(0, 2)) and its inits lie halfway between the
+# prior centre and a prior draw; on this data that gave R-hat 1.6-3.5 and
+# 25-75% divergent draws. The matched arms use jmjax's data-scaled defaults:
+# mu_bsld N(log median first SLD, 2), mu_ks/kg N(log(1 / median follow-up), 2),
+# mu_phi N(0, 1.5), omegas half-N(1), sigma half-N(0.5), link N(0, 2),
+# log lambda N(-2, 2), log gamma N(0, 1), survival coefficients N(0, 2).
 #
 # PROTOCOL (as for jmjax 0.5.1, dev/bench_m1_common.R): 4 chains in parallel
 # on 4 cores (jmjax: 4 JAX CPU devices; jmpost: parallel_chains = 4);
@@ -65,14 +78,19 @@ for (p in c("jmpost", "cmdstanr", "posterior", "dplyr"))
 suppressPackageStartupMessages(library(jmpost))
 
 PART    <- .envl("BM_PART", c("efficiency", "coverage", "ode"))
-DESIGNS <- .envl("BM_DESIGNS", c("sf_n200_w6", "sf_n200_w12", "sf_n500_w6", "sf_n500_w12",
-                                 "gsf_n200_w6", "gsf_n200_w12", "gsf_n500_w6", "gsf_n500_w12"))
-ARMS    <- .envl("BM_ARMS", c("R", "A", "P", "PC"))
+ALL_DESIGNS <- c("sf_n200_w6", "sf_n200_w12", "sf_n500_w6", "sf_n500_w12",
+                 "gsf_n200_w6", "gsf_n200_w12", "gsf_n500_w6", "gsf_n500_w12")
+DESIGNS <- .envl("BM_DESIGNS", ALL_DESIGNS)     # data seeds follow ALL_DESIGNS, whatever is run
+ARMS    <- .envl("BM_ARMS", c("R", "A", "AD", "PM", "PCM", "P", "PC"))
 NREP    <- .envi("BM_REPS", 20L)
+NREP_DEFAULT <- .envi("BM_REPS_DEFAULT", 5L)
 NREP_COV <- .envi("BM_REPS_COV", 100L)
 NREP_ODE <- .envi("BM_REPS_ODE", 5L)
 COV_DESIGN <- Sys.getenv("BM_COV_DESIGN", "sf_n200_w6")
-OUTDIR  <- Sys.getenv("BM_OUTDIR", path.expand("~/Documents/R/jmjax_results/m2"))
+# m2v2: the protocol after the 23 Nov review (Laplace-dispersed starts,
+# gradients counted including warm-up, tree depth, arm AD); the interim
+# results under the earlier protocol stay in jmjax_results/m2.
+OUTDIR  <- Sys.getenv("BM_OUTDIR", path.expand("~/Documents/R/jmjax_results/m2v2"))
 dir.create(OUTDIR, showWarnings = FALSE, recursive = TRUE)
 CSV <- file.path(OUTDIR, "m2.csv"); FITS <- file.path(OUTDIR, "m2_fits.csv")
 write_hardware(OUTDIR)
@@ -90,20 +108,28 @@ parse_design <- function(d) {
   p <- strsplit(d, "_", fixed = TRUE)[[1]]
   list(model = p[1], n = as.integer(sub("n", "", p[2])), weeks = as.integer(sub("w", "", p[3])))
 }
+# jmpost's simulators (0.0.1.9000) set the residual SD with
+#   sld_sd = ifelse(object@scaled_variance, .data$mu_sld * object@sigma, object@sigma)
+# inside dplyr::mutate(): ifelse() with a length-1 condition returns one
+# value, so with scaled_variance = TRUE every observation gets the SAME SD,
+# sigma times the FIRST row's mean - additive error, not the proportional
+# error jmpost's model (and ours) fits. We therefore simulate with a
+# negligible residual SD and add the proportional error, y ~ N(m, sigma m),
+# ourselves; everything else (parameters, survival, censoring) is jmpost's.
 simulate_design <- function(d, seed) {
   set.seed(seed)
   times <- seq(0, 3, by = d$weeks / 52)
   lm <- if (d$model == "sf") {
-    SimLongitudinalSteinFojo(times = times, sigma = TRUTH$sigma, mu_s = TRUTH$mu_s,
+    SimLongitudinalSteinFojo(times = times, sigma = 1e-10, mu_s = TRUTH$mu_s,
                              mu_g = TRUTH$mu_g, mu_b = TRUTH$mu_b, omega_b = TRUTH$omega_b,
                              omega_s = TRUTH$omega_s, omega_g = TRUTH$omega_g,
-                             link_identity = TRUTH$link, scaled_variance = TRUE)
+                             link_identity = TRUTH$link, scaled_variance = FALSE)
   } else {
-    SimLongitudinalGSF(times = times, sigma = TRUTH$sigma, mu_s = TRUTH$mu_s, mu_g = TRUTH$mu_g,
+    SimLongitudinalGSF(times = times, sigma = 1e-10, mu_s = TRUTH$mu_s, mu_g = TRUTH$mu_g,
                        mu_b = TRUTH$mu_b, mu_phi = TRUTH$mu_phi, omega_b = TRUTH$omega_b,
                        omega_s = TRUTH$omega_s, omega_g = TRUTH$omega_g,
                        omega_phi = TRUTH$omega_phi, link_identity = TRUTH$link,
-                       scaled_variance = TRUE)
+                       scaled_variance = FALSE)
   }
   sv <- SimSurvivalWeibullPH(lambda = TRUTH$lambda, gamma = TRUTH$gamma, time_max = 3,
                              time_step = 1 / 365, lambda_censor = 1 / 9000,
@@ -113,6 +139,7 @@ simulate_design <- function(d, seed) {
                       longitudinal = lm, survival = sv, .silent = TRUE)
   os <- as.data.frame(sim@survival); ld <- as.data.frame(sim@longitudinal)
   ld <- ld[ld$observed, c("subject", "arm", "study", "time", "sld")]
+  ld$sld <- stats::rnorm(nrow(ld), ld$sld, TRUTH$sigma * ld$sld)     # proportional error
   os$id <- match(os$subject, os$subject); ld$id <- match(ld$subject, os$subject)
   list(os = os, ld = ld, event_rate = mean(os$event), n_scans = nrow(ld) / nrow(os))
 }
@@ -143,8 +170,11 @@ fit_jmjax <- function(s, model, arm, seed, warmup, samples, kind = model) {
   pr <- c("ks", "kg", if (model == "gsf") "phi")
   ctl <- list(num_warmup = warmup, num_samples = samples, num_chains = CHAINS, seed = seed,
               progress_bar = FALSE, re_structure = "diagonal", return_b_draws = FALSE,
-              re_sd_by = list(var = "arm", effects = paste0("sld:", pr)))
-  if (arm == "A") ctl$rotate_absorbable <- FALSE
+              re_sd_by = list(var = "arm", effects = paste0("sld:", pr)),
+              count_warmup_steps = TRUE, return_divergence_info = TRUE,
+              return_divergence_U = FALSE)
+  if (arm %in% c("A", "AD")) ctl$rotate_absorbable <- FALSE
+  if (arm == "AD") ctl$dense_mass_beta <- TRUE
   f <- suppressMessages(jm_bayes(
     nl_marker(stats::as.formula(paste("sld ~", kind)),
               params = stats::setNames(rep(list(~ arm), length(pr)), pr), error = "proportional"),
@@ -169,21 +199,40 @@ fit_jmjax <- function(s, model, arm, seed, warmup, samples, kind = model) {
        mean_num_steps = cv$mean_num_steps %||% NA_real_, n_div = cv$n_divergences %||% NA_real_,
        rotation_k = cv$orthogonalize$rotation$k %||% NA, sg_corr = pc[["ks~kg"]]$median %||% NA_real_,
        ode_fail = sum(unlist(cv$ode_failures_at_draws)) %||% NA_real_,
-       map_used = isTRUE(cv$init$used))
+       map_used = isTRUE(cv$init$used), dispersed = isTRUE(cv$init$dispersed),
+       n_grad_warmup = cv$n_grad_warmup %||% NA_real_,
+       n_grad_sampling = cv$n_grad_sampling %||% NA_real_,
+       depth_mean = mean(ceiling(log2(as.numeric(cv$divergence_info$num_steps) + 1))),
+       step_size_mean = mean(unlist(cv$by_chain$step_size)))
 }
 
 # ---- jmpost ----------------------------------------------------------------------
-jmpost_model <- function(model, centred) {
-  lm <- if (model == "sf") LongitudinalSteinFojo(scaled_variance = TRUE, centred = centred) else
-    LongitudinalGSF(scaled_variance = TRUE, centred = centred)
-  JointModel(longitudinal = lm, survival = SurvivalWeibullPH(), link = Link(linkIdentity()))
+jmpost_model <- function(model, centred, matched = FALSE, s = NULL) {
+  if (!matched) {
+    lm <- if (model == "sf") LongitudinalSteinFojo(scaled_variance = TRUE, centred = centred) else
+      LongitudinalGSF(scaled_variance = TRUE, centred = centred)
+    return(JointModel(longitudinal = lm, survival = SurvivalWeibullPH(), link = Link(linkIdentity())))
+  }
+  first <- s$ld$sld[!duplicated(s$ld$id)]
+  cb <- log(stats::median(first[first > 0])); r0 <- log(1 / stats::median(s$os$time))
+  a <- list(mu_bsld = prior_normal(cb, 2), mu_ks = prior_normal(r0, 2), mu_kg = prior_normal(r0, 2),
+            omega_bsld = prior_normal(0, 1), omega_ks = prior_normal(0, 1),
+            omega_kg = prior_normal(0, 1), sigma = prior_normal(0, 0.5),
+            scaled_variance = TRUE, centred = centred)
+  lm <- if (model == "sf") do.call(LongitudinalSteinFojo, a) else
+    do.call(LongitudinalGSF, c(a, list(mu_phi = prior_normal(0, 1.5), omega_phi = prior_normal(0, 1))))
+  JointModel(longitudinal = lm,
+             survival = SurvivalWeibullPH(lambda = prior_lognormal(-2, 2), gamma = prior_lognormal(0, 1),
+                                          beta = prior_normal(0, 2)),
+             link = Link(linkIdentity(prior_normal(0, 2))))
 }
 COMPILE <- list()
-fit_jmpost <- function(s, model, centred, seed, warmup, samples) {
-  jm <- jmpost_model(model, centred)
-  key <- paste(model, centred)
+fit_jmpost <- function(s, model, centred, seed, warmup, samples, matched = FALSE) {
+  if (matched) { old <- options(jmpost.prior_shrinkage = 0.9); on.exit(options(old), add = TRUE) }
+  jm <- jmpost_model(model, centred, matched, s)
+  key <- paste(model, centred, matched)
   if (is.null(COMPILE[[key]])) {
-    COMPILE[[key]] <<- as.numeric(system.time(suppressMessages(compileStanModel(jm)))[["elapsed"]])
+    COMPILE[[key]] <<- as.numeric(system.time(compileStanModel(jm))[["elapsed"]])
   }
   dat <- DataJoint(
     subject = DataSubject(data = s$os, subject = "subject", arm = "arm", study = "study"),
@@ -191,7 +240,8 @@ fit_jmpost <- function(s, model, centred, seed, warmup, samples) {
     longitudinal = DataLongitudinal(data = s$ld, formula = sld ~ time))
   tm <- system.time(mp <- suppressMessages(suppressWarnings(sampleStanModel(
     jm, data = dat, iter_warmup = warmup, iter_sampling = samples, chains = CHAINS,
-    parallel_chains = CHAINS, seed = seed, refresh = 0, show_messages = FALSE))))
+    parallel_chains = CHAINS, seed = seed, refresh = 0, show_messages = FALSE,
+    save_warmup = TRUE))))
   fit <- cmdstanr::as.CmdStanMCMC(mp)
   pfx <- if (model == "sf") "lm_sf_" else "lm_gsf_"
   pr <- c("ks", "kg", if (model == "gsf") "phi")
@@ -211,21 +261,32 @@ fit_jmpost <- function(s, model, centred, seed, warmup, samples) {
   M <- do.call(cbind, c(cols, list(alpha_link = g("link_identity")), Dc,
                         list(sigma_e_sld = g(paste0(pfx, "sigma")))))[, qnames(model), drop = FALSE]
   ds <- fit$diagnostic_summary(quiet = TRUE)
+  sd_all <- posterior::as_draws_df(fit$sampler_diagnostics(inc_warmup = TRUE))
+  warm <- sd_all$.iteration <= warmup
   list(draws = M, chains = CHAINS, n_per_chain = samples,
        sec = as.numeric(fit$time()$total %||% tm[["elapsed"]]),
-       mean_num_steps = NA_real_, n_div = sum(ds$num_divergent), rotation_k = NA,
-       sg_corr = NA_real_, ode_fail = NA_real_, map_used = NA, compile = COMPILE[[key]])
+       mean_num_steps = mean(sd_all$n_leapfrog__[!warm]), n_div = sum(ds$num_divergent),
+       rotation_k = NA, sg_corr = NA_real_, ode_fail = NA_real_, map_used = NA,
+       dispersed = NA, compile = COMPILE[[key]],
+       n_grad_warmup = sum(sd_all$n_leapfrog__[warm]),
+       n_grad_sampling = sum(sd_all$n_leapfrog__[!warm]),
+       depth_mean = mean(sd_all$treedepth__[!warm]),
+       step_size_mean = mean(sd_all$stepsize__[!warm]))
 }
 
 # ---- one fit, doubling until the bar is met ----------------------------------------
+MAX_DBL_DEFAULT <- .envi0("BM_MAX_DOUBLINGS_DEFAULT", 0L)   # jmpost-default arms: one full-length run
 run_one <- function(s, model, arm, seed, kind = model) {
-  for (att in 0:MAX_DBL) {
+  for (att in 0:(if (arm %in% c("P", "PC")) MAX_DBL_DEFAULT else MAX_DBL)) {
     n_s <- SAMPLES * 2^att
     obj <- switch(arm,
       R = fit_jmjax(s, model, "R", seed, WARMUP, n_s, kind),
       A = fit_jmjax(s, model, "A", seed, WARMUP, n_s, kind),
+      AD = fit_jmjax(s, model, "AD", seed, WARMUP, n_s, kind),
       P = fit_jmpost(s, model, FALSE, seed, WARMUP, n_s),
-      PC = fit_jmpost(s, model, TRUE, seed, WARMUP, n_s))
+      PC = fit_jmpost(s, model, TRUE, seed, WARMUP, n_s),
+      PM = fit_jmpost(s, model, FALSE, seed, WARMUP, n_s, matched = TRUE),
+      PCM = fit_jmpost(s, model, TRUE, seed, WARMUP, n_s, matched = TRUE))
     dg <- diag_draws(obj); obj$diag <- dg; obj$attempt <- att; obj$meets <- meets_bar(dg)
     if (obj$meets) break
   }
@@ -233,7 +294,9 @@ run_one <- function(s, model, arm, seed, kind = model) {
 }
 
 FIT_COLS <- c("part", "config", "seed", "arm", "kind", "attempt", "meets_bar", "sec", "sec_compile",
-              "n_div", "rotation_k", "sg_corr", "ode_fail", "map_used", "event_rate", "n_scans")
+              "n_div", "rotation_k", "sg_corr", "ode_fail", "map_used", "event_rate", "n_scans",
+              "n_draws", "n_grad_warmup", "n_grad_sampling", "mean_num_steps", "depth_mean",
+              "step_size_mean", "dispersed")
 done <- if (file.exists(FITS)) utils::read.csv(FITS, stringsAsFactors = FALSE) else NULL
 have <- function(part, cf, r, a, kind) !is.null(done) &&
   any(done$part == part & done$config == cf & done$seed == r & done$arm == a & done$kind == kind)
@@ -244,15 +307,16 @@ run_cell <- function(part, cf, reps, arms, kind = NULL) {
   done <<- if (file.exists(FITS)) utils::read.csv(FITS, stringsAsFactors = FALSE) else NULL
   for (r in reps) {
     todo <- arms[!vapply(arms, function(a) have(part, cf, r, a, kind), logical(1))]
+    todo <- todo[!(todo %in% c("P", "PC") & r > NREP_DEFAULT)]
     if (!length(todo)) next
-    s <- simulate_design(d, seed = 100000L + 1000L * match(cf, DESIGNS, 0L) + r)
+    s <- simulate_design(d, seed = 100000L + 1000L * match(cf, ALL_DESIGNS, 0L) + r)
     cat(sprintf("\n== %s %s rep %d: %d subjects, %.0f%% events, %.1f scans per subject\n",
                 part, cf, r, nrow(s$os), 100 * s$event_rate, s$n_scans))
     for (a in todo) {
       obj <- tryCatch(run_one(s, d$model, a, r, kind), error = function(e) {
         cat("   ", cf, a, "rep", r, "FAILED:", conditionMessage(e), "\n"); NULL })
       if (is.null(obj)) next
-      sc <- if (a %in% c("R", "A")) {
+      sc <- if (a %in% c("R", "A", "AD")) {
         tryCatch(as.numeric(fit_jmjax(s, d$model, a, 1L, 5L, 5L, kind)$sec), error = function(e) NA_real_)
       } else obj$compile
       rows <- rows_of(obj, "m2", cf, NA_integer_, r, if (kind == d$model) a else paste0(a, "_", kind),
@@ -262,7 +326,12 @@ run_cell <- function(part, cf, reps, arms, kind = NULL) {
                        attempt = obj$attempt, meets_bar = obj$meets, sec = obj$sec, sec_compile = sc,
                        n_div = obj$n_div, rotation_k = obj$rotation_k, sg_corr = obj$sg_corr,
                        ode_fail = obj$ode_fail, map_used = obj$map_used,
-                       event_rate = s$event_rate, n_scans = s$n_scans)
+                       event_rate = s$event_rate, n_scans = s$n_scans,
+                       n_draws = nrow(obj$draws), n_grad_warmup = obj$n_grad_warmup %||% NA,
+                       n_grad_sampling = obj$n_grad_sampling %||% NA,
+                       mean_num_steps = obj$mean_num_steps %||% NA,
+                       depth_mean = obj$depth_mean %||% NA, step_size_mean = obj$step_size_mean %||% NA,
+                       dispersed = obj$dispersed %||% NA)
       utils::write.table(fr[, FIT_COLS], FITS, sep = ",", row.names = FALSE,
                          col.names = !file.exists(FITS), append = file.exists(FITS))
       progress_line(rows, sprintf("%s rep %3d %s%s", cf, r, a, if (kind == d$model) "" else paste0(" (", kind, ")")))
@@ -277,13 +346,16 @@ if ("coverage" %in% PART) {
 }
 if ("ode" %in% PART) run_cell("ode", "sf_n200_w6", seq_len(NREP_ODE), "R", kind = "sf_ode")
 
-# ---- tables -------------------------------------------------------------------------
+# ---- tables ----
+make_tables <- function() {
 R <- read_done(CSV)
 FT <- utils::read.csv(FITS, stringsAsFactors = FALSE)
 FT <- FT[!duplicated(FT[, c("part", "config", "seed", "arm", "kind")]), ]
 S <- fit_summary(R)
-lab <- c(R = "jmjax rotated", A = "jmjax unrotated", P = "jmpost (non-centred, default)",
-         PC = "jmpost centred", R_sf_ode = "jmjax rotated, SF through diffrax")
+lab <- c(R = "jmjax rotated", A = "jmjax unrotated", AD = "jmjax unrotated, dense beta",
+         PM = "jmpost non-centred, matched priors", PCM = "jmpost centred, matched priors",
+         P = "jmpost defaults (non-centred)", PC = "jmpost defaults, centred",
+         R_sf_ode = "jmjax rotated, SF through diffrax")
 L <- c("## jmjax 0.6.0 against jmpost: SF-OS and GSF-OS (data from jmpost's simulators)", "",
        "Median [IQR] over replicates of the smallest bulk ESS/s per block; only runs meeting the",
        "bar (every reported parameter R-hat < 1.01, bulk and tail ESS > 400). Wall time: jmjax",
@@ -305,7 +377,8 @@ for (cf in unique(S$config)) {
   }
   ok <- X[X$meets_bar, ]
   rr <- character(0)
-  for (p in list(c("R", "A"), c("R", "P"), c("R", "PC"), c("A", "P"), c("P", "PC"))) {
+  for (p in list(c("R", "A"), c("R", "AD"), c("AD", "A"), c("R", "PM"), c("R", "PCM"), c("A", "PM"), c("PM", "PCM"),
+                 c("R", "P"), c("R", "PC"))) {
     if (!all(p %in% ok$arm)) next
     m <- merge(ok[ok$arm == p[1], ], ok[ok$arm == p[2], ], by = "seed"); if (!nrow(m)) next
     cell <- function(v) mi(m[[paste0(v, ".x")]] / m[[paste0(v, ".y")]])
@@ -313,6 +386,28 @@ for (cf in unique(S$config)) {
                         cell("alpha"), cell("Sigma")))
   }
   if (length(rr)) L <- c(L, "", "| ratio | pairs | beta | alpha | D |", "|---|---:|---:|---:|---:|", rr)
+  # geometry vs implementation: ESS per draw and per 1000 gradients
+  # (leapfrog steps, warm-up included), gradients per second, tree depth
+  if ("n_grad_warmup" %in% names(FT)) {
+    G <- merge(X[X$meets_bar, ], FT[FT$config == cf & FT$part == "efficiency",
+                                    c("seed", "arm", "n_grad_warmup", "n_grad_sampling",
+                                      "depth_mean", "step_size_mean", "n_draws")],
+               by = c("seed", "arm"))
+    if (nrow(G)) {
+      ng <- G$n_grad_warmup + G$n_grad_sampling
+      L <- c(L, "", "| arm | beta ESS/draw | alpha ESS/draw | D ESS/draw | beta ESS/1k grad | alpha ESS/1k grad | D ESS/1k grad | grad/s | tree depth | step size |",
+             "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
+      for (a in intersect(names(lab), unique(G$arm))) {
+        i <- G$arm == a
+        e <- function(b) G[[b]][i] * G$sec[i]
+        L <- c(L, sprintf("| %s | %s | %s | %s | %s | %s | %s | %s | %s | %s |", lab[a],
+                          mi(e("beta") / G$n_draws[i]), mi(e("alpha") / G$n_draws[i]),
+                          mi(e("Sigma") / G$n_draws[i]), mi(1e3 * e("beta") / ng[i]),
+                          mi(1e3 * e("alpha") / ng[i]), mi(1e3 * e("Sigma") / ng[i]),
+                          mi(ng[i] / G$sec[i]), mi(G$depth_mean[i]), mi(G$step_size_mean[i])))
+      }
+    }
+  }
   L <- c(L, "")
 }
 # ESS/s ratio R/A against scan density
@@ -349,3 +444,5 @@ if (nrow(O)) {
                      as.integer(sum(Fo$ode_fail, na.rm = TRUE)), as.integer(sum(Fo$n_div, na.rm = TRUE))))
 }
 writeLines(L, file.path(OUTDIR, "m2_tables.md")); cat(L, sep = "\n")
+}
+if (!nzchar(Sys.getenv("BM_NO_TABLES"))) make_tables()

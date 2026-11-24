@@ -56,6 +56,7 @@ import warnings
 import numpy as np
 import jax
 import jax.numpy as jnp
+import jax.scipy.linalg  # noqa: F401  (solve_triangular, centred W with group SDs)
 import numpyro
 import numpyro.distributions as dist
 from numpyro.infer import MCMC, NUTS
@@ -63,7 +64,8 @@ from numpyro.infer.initialization import init_to_median
 from numpyro.diagnostics import summary as numpyro_summary
 
 from .absorbable import (_absorbable_basis_multi, _householder_reflectors,
-                         _apply_reflectors, _absorbable_basis_param, _union_basis)
+                         _apply_reflectors, _absorbable_basis_param, _union_basis,
+                         _extend_by_groups)
 from . import nonlinear as _nl
 
 RHAT_CONVERGED_THRESHOLD = 1.05
@@ -90,7 +92,8 @@ def build_model_multi(P, Q, n_splines, block_sizes, baseline_hazard="spline",
                       spline_penalty_rate=0.5, gen_reflectors=None,
                       center_absorbable=False, nl_specs=None, n_markers=None,
                       sigma_e_hn_scale=None, sigma_b_hn_scale=None, n_sigma_p=0,
-                      n_groups=1, group_cols=None):
+                      n_groups=1, group_cols=None, gen_col_group=None,
+                      fixed_sigma_b=None, fixed_sigma_b_grp=None, centered_re=False):
     """Return the NumPyro model for the markers: linear ones through the flat
     arrays (X, Z, ...), nonlinear ones (jmjax 0.6.0) through nl_specs
     (static, one dict per marker) and the model argument nl_data."""
@@ -154,7 +157,10 @@ def build_model_multi(P, Q, n_splines, block_sizes, baseline_hazard="spline",
             log_h0_quad = jnp.einsum("nks,s->nk", B_quad, W)
 
         # ---- random effects -------------------------------------------
-        if sigma_b_hn_scale is not None:
+        if fixed_sigma_b is not None:
+            # benchmark control (the 'fixL' arms): SDs held at given values
+            sigma_b = numpyro.deterministic("sigma_b", jnp.asarray(fixed_sigma_b))
+        elif sigma_b_hn_scale is not None:
             sigma_b = numpyro.sample("sigma_b", dist.HalfNormal(jnp.asarray(sigma_b_hn_scale)))
         elif sigma_b_prior_mean is not None:
             _sm = jnp.maximum(jnp.asarray(sigma_b_prior_mean), 1e-8)
@@ -188,12 +194,35 @@ def build_model_multi(P, Q, n_splines, block_sizes, baseline_hazard="spline",
             # (b_std rows stay iid N(0, I)); Lemma 1 needs the basis
             # extended by the group indicators (fit_nuts_multi does that).
             hn = 2.0 if sigma_b_hn_scale is None else jnp.asarray(sigma_b_hn_scale)[jnp.asarray(gcols)]
-            sb_g = numpyro.sample("sigma_b_grp", dist.HalfNormal(hn).expand([G - 1, len(gcols)])
-                                  .to_event(2))
+            if fixed_sigma_b_grp is not None:
+                sb_g = numpyro.deterministic("sigma_b_grp", jnp.asarray(fixed_sigma_b_grp)
+                                             .reshape(G - 1, len(gcols)))
+            else:
+                sb_g = numpyro.sample("sigma_b_grp", dist.HalfNormal(hn).expand([G - 1, len(gcols)])
+                                      .to_event(2))
             S = jnp.tile(sigma_b[None, :], (G, 1))
             S = S.at[1:, jnp.asarray(gcols)].set(sb_g)
             S_rows = S[re_group]                                  # [N, Q]
-        if gen_reflectors is not None and center_absorbable:
+        if gen_reflectors is not None and center_absorbable and S_rows is not None:
+            # Group-specific SDs: every generator column c lives inside one
+            # group g(c) (blocked basis, absorbable._extend_by_groups), and its
+            # row is W_c ~ N(0, L_g L_g'), L_g = diag(S_g) L_corr, so that
+            # U_c = L_g^{-1} W_c is iid N(0, I) as in the non-centred model
+            # (exact for any fixed L per row); the absorbable shift is then
+            # one fixed vector in W whatever the SDs (theory note v2).
+            Vh = jnp.asarray(gen_reflectors)
+            kg = int(gen_reflectors.shape[1])
+            cg = jnp.asarray(np.asarray(gen_col_group, int))
+            Lrows = S[cg][:, :, None] * L_corr[None, :, :]          # [kg, Q, Q]
+            Wc = numpyro.sample("b_gen_W", dist.MultivariateNormal(
+                jnp.zeros(Q), scale_tril=Lrows).to_event(1))
+            Uc = jax.vmap(lambda Lr, w: jax.scipy.linalg.solve_triangular(
+                Lr, w, lower=True))(Lrows, Wc)
+            Vr = numpyro.sample("b_gen_V", dist.Normal(0.0, 1.0)
+                                .expand([int(gen_reflectors.shape[0]) - kg, Q]).to_event(2))
+            b_std = _apply_reflectors(Vh, jnp.concatenate([Uc, Vr], axis=0))
+            b = numpyro.deterministic("b", (b_std @ L_corr.T) * S_rows)
+        elif gen_reflectors is not None and center_absorbable:
             # b = H [W; V L'], W rows ~ N(0, L L') (centred), V iid N(0, 1)
             Vh = jnp.asarray(gen_reflectors)
             kg = int(gen_reflectors.shape[1])
@@ -212,6 +241,13 @@ def build_model_multi(P, Q, n_splines, block_sizes, baseline_hazard="spline",
             b_std = _apply_reflectors(Vh, jnp.concatenate([U, Vr], axis=0))
             b = numpyro.deterministic("b", b_std @ L.T if S_rows is None
                                       else (b_std @ L_corr.T) * S_rows)
+        elif centered_re:
+            # benchmark comparator: every random effect centred, b_i ~ N(0, L_i L_i')
+            Lsub = (jnp.broadcast_to(L, (N_sub, Q, Q)) if S_rows is None
+                    else S_rows[:, :, None] * L_corr[None, :, :])
+            bc = numpyro.sample("b_c", dist.MultivariateNormal(
+                jnp.zeros(Q), scale_tril=Lsub).to_event(1))
+            b = numpyro.deterministic("b", bc)
         else:
             b_std = numpyro.sample("b_std", dist.Normal(0.0, 1.0).expand([N_sub, Q]).to_event(2))
             b = numpyro.deterministic("b", b_std @ L.T if S_rows is None
@@ -344,36 +380,228 @@ def _prep_linear(y, X, Z, subj, marker, XS, ZS, XQ, ZQ, N, P, Q, nq):
             np.asarray(XQ, float).reshape(C, N, nq, P), np.asarray(ZQ, float).reshape(C, N, nq, Q))
 
 
-def _map_init(model, model_kwargs, seed, num_chains, jitter=0.05, maxiter=2000):
-    """Posterior mode by L-BFGS in NumPyro's unconstrained space, as the
-    starting point of every chain (plus a small jitter per chain, so R-hat
-    keeps its power). Nonlinear and ODE markers usually need it: a prior draw
-    can start an exponential trajectory far outside the data."""
+def _map_init(model, model_kwargs, seed, num_chains, jitter=0.05, maxiter=2000,
+              descent_iters=3000, dispersion=1.0, max_sd=1.0):
+    """Posterior mode in NumPyro's unconstrained space, as the starting point
+    of every chain (plus a small jitter per chain, so R-hat keeps its power).
+    Nonlinear and ODE markers usually need it: a prior draw can start an
+    exponential trajectory far outside the data, where the step size of a
+    chain collapses.
+
+    Two stages, both keeping the best FINITE point seen:
+      1. Adam (per-coordinate step sizes) with rejection: a step that
+         overflows or does not decrease is not taken, the learning rate is
+         halved and the step retried, so the path stays where the density is
+         finite;
+      2. L-BFGS from there, with a non-finite trial point given a finite
+         penalty that rises with its distance from the last finite point (so
+         the line search backs off rather than aborts).
+    (Before 0.6.0, a non-finite first trial step was reported with a zero
+    gradient, which L-BFGS took for a stationary point: the 'mode' was the
+    prior-median start, and one chain in seven could start where it never
+    moved.)
+
+    Chains then start DISPERSED around the mode (dispersion > 0, the
+    default): chain c starts at mode + dispersion * Sigma^{1/2} z_c, Sigma
+    the inverse of the Hessian of the negative log density at the mode (the
+    Laplace approximation; Hessian by central differences of the gradient,
+    which also works through the ODE solver), with every direction's SD
+    capped at max_sd on the unconstrained scale and non-positive curvature
+    floored. Starting all chains at one point can hide multimodality; the
+    R-hat of chains started apart can see it. A start whose density or
+    gradient is not finite is redrawn at half the dispersion (up to five
+    times), then falls back to the small jitter. dispersion = 0 gives the
+    jitter of 0.6.0's development versions."""
     import scipy.optimize
     from jax.flatten_util import ravel_pytree
     from numpyro.infer.util import initialize_model
-    info = initialize_model(jax.random.PRNGKey(seed), model, model_kwargs=model_kwargs,
-                            init_strategy=init_to_median(num_samples=15))
-    flat0, unravel = ravel_pytree(info.param_info.z)
-    vg = jax.jit(jax.value_and_grad(lambda f: info.potential_fn(unravel(f))))
-
-    def fun(x):
-        v, g = vg(jnp.asarray(x))
-        v = float(v); g = np.asarray(g, dtype=float)
-        if not np.isfinite(v) or not np.all(np.isfinite(g)):
-            return 1e300, np.zeros_like(g)
-        return v, g
-    x0 = np.asarray(flat0, dtype=float)
-    res = scipy.optimize.minimize(fun, x0, jac=True, method="L-BFGS-B",
-                                  options={"maxiter": int(maxiter)})
-    ok = bool(np.isfinite(res.fun) and res.fun < 1e299)
-    x = np.asarray(res.x, float) if ok else x0
+    # Up to three starting points: if the search from one barely moves (its
+    # start had overflowing gradients, say), it is repeated from a fresh
+    # default start drawn with another key.
+    for attempt in range(3):
+        info = initialize_model(jax.random.PRNGKey(seed + 7919 * attempt), model,
+                                model_kwargs=model_kwargs,
+                                init_strategy=init_to_median(num_samples=15))
+        flat0, unravel = ravel_pytree(info.param_info.z)
+        out = _mode_search(info, flat0, unravel, descent_iters, maxiter)
+        moved = (out["best_x"] is not None and out["v_start"] is not None
+                 and out["v_start"] - out["best_v"] >= 1e-6 * max(1.0, abs(out["v_start"])))
+        if moved:
+            break
+    used = out["best_x"] is not None
+    xb = out["best_x"] if used else np.asarray(flat0, dtype=float)
     rng = np.random.default_rng(seed)
-    pts = [x + jitter * rng.standard_normal(x.shape) for _ in range(max(1, num_chains))]
+    lap = None
+    if used and dispersion > 0:
+        try:
+            pts, lap = _laplace_starts(info, xb, unravel, max(1, num_chains), dispersion,
+                                       max_sd, rng)
+        except Exception as e:                       # fall back to the jitter
+            pts, lap = None, {"error": str(e)}
+    else:
+        pts = None
+    if pts is None:
+        pts = [xb + jitter * rng.standard_normal(xb.shape) for _ in range(max(1, num_chains))]
     init = (jax.vmap(unravel)(jnp.asarray(np.stack(pts))) if num_chains > 1
             else unravel(jnp.asarray(pts[0])))
-    return init, {"used": ok, "converged": bool(res.success), "n_iter": int(res.nit),
-                  "neg_log_density": float(res.fun) if ok else None}
+    report = {"used": used, "attempts": attempt + 1, "neg_log_density_start": out["v_start"],
+              "neg_log_density_after_descent": out["v_descent"],
+              "neg_log_density": None if not used else float(out["best_v"]),
+              "descent_iters": int(out["it1"]), "lbfgs_iters": out["lbfgs_iters"],
+              "converged": out["converged"], "laplace": lap,
+              "dispersed": bool(lap is not None and "error" not in lap)}
+    if not moved:
+        warnings.warn("the posterior-mode search barely moved from any of its three starts; "
+                      "the chains start from the default point", RuntimeWarning)
+    return init, report
+
+
+def _laplace_starts(info, xb, unravel, n, dispersion, max_sd, rng, chunk=32, eps=1e-5):
+    """Starting points mode + dispersion * Sigma^{1/2} z for _map_init()."""
+    d = int(xb.size)
+    grad = jax.jit(jax.vmap(jax.grad(lambda f: info.potential_fn(unravel(f)))))
+    vg = jax.jit(jax.value_and_grad(lambda f: info.potential_fn(unravel(f))))
+    H = np.zeros((d, d))
+    for s0 in range(0, d, chunk):
+        idx = np.arange(s0, min(s0 + chunk, d))
+        E = np.zeros((chunk, d)); E[np.arange(len(idx)), idx] = eps
+        gp = np.asarray(grad(jnp.asarray(xb[None, :] + E)))
+        gm = np.asarray(grad(jnp.asarray(xb[None, :] - E)))
+        H[:, idx] = ((gp - gm) / (2 * eps))[:len(idx)].T
+    H = 0.5 * (H + H.T)
+    if not np.all(np.isfinite(H)):
+        raise FloatingPointError("non-finite Hessian at the mode")
+    lam, V = np.linalg.eigh(H)
+    floor = 1.0 / max_sd ** 2
+    lamf = np.maximum(lam, floor)
+    sd_dirs = 1.0 / np.sqrt(lamf)
+    pts, scales = [], []
+    for _ in range(n):
+        z = rng.standard_normal(d)
+        sc = dispersion
+        for _try in range(6):
+            x = xb + sc * (V @ (sd_dirs * z))
+            v, g = vg(jnp.asarray(x))
+            if np.isfinite(float(v)) and np.all(np.isfinite(np.asarray(g))):
+                break
+            sc *= 0.5
+        else:
+            return None, {"error": "no finite dispersed start"}
+        pts.append(x); scales.append(sc)
+    return pts, {"dim": d, "min_eigenvalue": float(lam.min()),
+                 "n_floored": int((lam < floor).sum()), "max_sd": float(max_sd),
+                 "dispersion_used": [float(v) for v in scales]}
+
+
+def _divergence_info(mcmc, raw, Q_diag, grp, G, gcols, want_U=True):
+    """Per draw (chain-major, as the draws): the divergence flag, the chain,
+    and the standardized random effects projected on the absorbable basis,
+    U = Q' b_std [k, Q] (the coordinates the rotation makes explicit; for an
+    unrotated fit the same projection), with b_std_i = L_corr^{-1} (b_i / S_g(i))."""
+    xf = mcmc.get_extra_fields(group_by_chain=True)
+    divc = np.asarray(xf["diverging"])                       # [chains, S]
+    nch, ns = divc.shape
+    out = {"diverging": divc.reshape(-1).astype(bool),
+           "num_steps": np.asarray(xf["num_steps"]).reshape(-1).astype(int),
+           "chain": np.repeat(np.arange(1, nch + 1), ns)}
+    if not want_U or Q_diag is None or "b" not in raw:
+        return out
+    b = np.asarray(raw["b"], float)                          # [S, N, Q]
+    sb = np.asarray(raw["sigma_b"], float).reshape(b.shape[0], -1)
+    if G > 1 and "sigma_b_grp" in raw:
+        sg = np.asarray(raw["sigma_b_grp"], float).reshape(b.shape[0], G - 1, -1)
+        Srows = np.repeat(sb[:, None, :], G, axis=1)
+        Srows[:, 1:, gcols] = sg
+        Srows = Srows[:, np.asarray(grp, int), :]            # [S, N, Q]
+    else:
+        Srows = sb[:, None, :]
+    bs = b / Srows
+    if "L_corr" in raw:
+        Lc = np.asarray(raw["L_corr"], float)
+        bs = np.swapaxes(np.linalg.solve(Lc, np.swapaxes(bs, 1, 2)), 1, 2)
+    out["U"] = np.einsum("nk,snq->skq", np.asarray(Q_diag, float), bs)
+    out["basis_groups"] = None
+    if G > 1:
+        g = np.asarray(grp, int)
+        out["basis_groups"] = [int(np.bincount(g[np.abs(Q_diag[:, c]) > 1e-12]).argmax())
+                               for c in range(Q_diag.shape[1])]
+    return out
+
+
+def _mode_search(info, flat0, unravel, descent_iters, maxiter):
+    """The two stages of _map_init() from one starting point."""
+    import scipy.optimize
+    vg = jax.jit(jax.value_and_grad(lambda f: info.potential_fn(unravel(f))))
+    best = {"v": np.inf, "x": None}
+
+    def ev(x):
+        v, g = vg(jnp.asarray(x))
+        v = float(v); g = np.asarray(g, dtype=float)
+        ok = bool(np.isfinite(v) and np.all(np.isfinite(g)))
+        if ok and v < best["v"]:
+            best["v"], best["x"] = v, np.array(x, dtype=float)
+        return v, g, ok
+
+    x = np.asarray(flat0, dtype=float)
+    v, g, ok = ev(x)
+    v_start = v if ok else None
+    # ---- 1. Adam with rejection ------------------------------------------
+    # Per-coordinate step sizes: the population parameters and the N x Q
+    # random-effect coordinates have very different gradient scales, and a
+    # single step length lets the many subject coordinates take all the
+    # progress. A step that overflows or raises the objective by more than a
+    # little is not taken; the learning rate is halved and the step retried.
+    lr0, lr, b1, b2, eps = 0.05, 0.05, 0.9, 0.999, 1e-8
+    m1 = np.zeros_like(x); m2 = np.zeros_like(x)
+    it1 = 0
+    if ok:
+        stall = 0
+        for it1 in range(1, int(descent_iters) + 1):
+            gc = np.clip(g, -1e100, 1e100)        # squares stay finite
+            m1 = b1 * m1 + (1 - b1) * gc
+            m2 = b2 * m2 + (1 - b2) * gc * gc
+            step = (m1 / (1 - b1 ** it1)) / (np.sqrt(m2 / (1 - b2 ** it1)) + eps)
+            step = np.where(np.isfinite(step), step, 0.0)
+            while lr > 1e-10:
+                xn = x - lr * step
+                vn, gn_vec, okn = ev(xn)
+                if okn and vn <= v + 1e-6 * max(1.0, abs(v)):
+                    break
+                lr *= 0.5
+            if lr <= 1e-10:
+                break
+            stall = stall + 1 if (v - vn) < 1e-10 * max(1.0, abs(v)) else 0
+            x, v, g = xn, vn, gn_vec
+            lr = min(lr * 1.05, lr0)
+            if stall >= 50:
+                break
+    v_descent = best["v"]
+
+    # ---- 2. L-BFGS -------------------------------------------------------
+    # A non-finite trial point gets a finite penalty that grows with the
+    # distance from the last finite point, with the gradient pointing back to
+    # it, so the line search backs off instead of aborting.
+    last = {"x": None, "v": None}
+
+    def fun(xx):
+        vv, gg, okk = ev(xx)
+        if okk:
+            last["x"], last["v"] = np.array(xx, dtype=float), vv
+            return vv, gg
+        dx = np.asarray(xx, dtype=float) - last["x"]
+        return last["v"] + 1e6 * (1.0 + float(dx @ dx)), 2e6 * dx
+    res = None
+    if best["x"] is not None:
+        last["x"], last["v"] = best["x"].copy(), best["v"]
+        try:
+            res = scipy.optimize.minimize(fun, best["x"], jac=True, method="L-BFGS-B",
+                                          options={"maxiter": int(maxiter)})
+        except Exception:
+            res = None
+    return {"best_x": best["x"], "best_v": best["v"], "v_start": v_start,
+            "v_descent": None if not np.isfinite(v_descent) else v_descent, "it1": it1,
+            "lbfgs_iters": None if res is None else int(res.nit),
+            "converged": bool(res is not None and res.success)}
 
 
 def _nl_param_corr(raw, specs, data):
@@ -442,9 +670,6 @@ def fit_nuts_multi(y, X, Z, subj, marker, XS, ZS, XQ, ZQ, T_surv, event,
         G = int(grp.max()) + 1
         gcols = [int(v) for v in np.atleast_1d(re_group_cols)]
         levels = [str(v) for v in np.atleast_1d(re_group_levels)]
-        if center_absorbable_requested(control) and G > 1:
-            raise ValueError("center_absorbable is not available with group-specific "
-                             "random-effect SDs")
     if any(sp["cumhaz"] == "ode" for sp in nl_specs):
         if not (len(nl_specs) == 1 and X.shape[0] == 0
                 and str(control.get("baseline_hazard", "spline")) == "weibull"):
@@ -460,14 +685,21 @@ def fit_nuts_multi(y, X, Z, subj, marker, XS, ZS, XQ, ZQ, T_surv, event,
     baseline_hazard = str(control.get("baseline_hazard", "spline"))
     spline_prior = str(control.get("spline_prior", "independent"))
     center_absorbable = bool(control.get("center_absorbable", False))
+    centered_re = bool(control.get("centered_re", False))
+    if centered_re and control.get("rotate_absorbable", True) is not False:
+        raise ValueError("control$centered_re = TRUE needs rotate_absorbable = FALSE")
     if center_absorbable and control.get("rotate_absorbable", True) is False:
         raise ValueError("control$center_absorbable = TRUE needs the rotation "
                          "(rotate_absorbable = FALSE was given)")
 
     # ---- rotation: one Q for the union over markers ------------------
     gen_reflectors = None
+    gen_col_group = None
     rot_report = None
-    if control.get("rotate_absorbable", True) is not False:
+    Q_diag = None              # basis for the divergence diagnostics (any arm)
+    do_rotate = control.get("rotate_absorbable", True) is not False
+    want_div = bool(control.get("return_divergence_info", False))
+    if do_rotate or want_div:
         # Linear markers: the joint construction on their own columns (time
         # grid, Condition (S)). Nonlinear markers: the parameter-level
         # construction (no grid, no (S)). Stacked marker-specific beta and b
@@ -491,14 +723,22 @@ def fit_nuts_multi(y, X, Z, subj, marker, XS, ZS, XQ, ZQ, T_surv, event,
             nl_k.append(0 if Qm is None else int(Qm.shape[1]))
             info["dim_ker_M"] = int(info["dim_ker_M"]) + int(im.get("dim_ker_M", 0))
             Qb = Qm if Qb is None else (_union_basis([Qb, Qm]) if Qm is not None else Qb)
+        Q_diag = Qb
+        k_before_groups = None if Qb is None else int(Qb.shape[1])
         if Qb is not None and G > 1:
-            # Lemma 1 with group-specific SDs: the standardized shift of
-            # subject i is delta_i' L_g(i)^{-T}, so its columns lie in the
-            # span of (column of Q) x (group indicator). Unchanged when the
-            # indicators are already in span(Q) (e.g. SDs by arm, with arm a
-            # covariate of the parameters).
-            Qb = _union_basis([Qb[:, [j]] * (grp == g)[:, None]
-                               for j in range(Qb.shape[1]) for g in range(G)])
+            # Lemma 1 with group-specific SDs (theory note v2, Proposition 4):
+            # localization needs span(Q) to contain a o 1_g for every a in it
+            # and every group g, i.e. closure under the group indicators; the
+            # products are added and the rank cut drops what is already there
+            # (span{1, arm} with SDs by arm: nothing added). The rotation is
+            # exact for any fixed basis either way. With center_absorbable the
+            # same span is built group by group, one group per column.
+            Q_diag, _ = _extend_by_groups(Qb, grp, blocked=True)
+            Qb, gen_col_group = _extend_by_groups(Qb, grp, blocked=center_absorbable)
+            if not center_absorbable:
+                gen_col_group = None
+        if not do_rotate:
+            Qb = None
         if info["condition_s_residual"] > 1e-6:
             warnings.warn(
                 "rotate_absorbable: Condition (S) fails for %d of the %d "
@@ -508,7 +748,9 @@ def fit_nuts_multi(y, X, Z, subj, marker, XS, ZS, XQ, ZQ, T_surv, event,
                    info["condition_s_residual"]), RuntimeWarning, stacklevel=2)
         if Qb is not None:
             gen_reflectors = _householder_reflectors(Qb)
-        rot_report = {
+        if gen_reflectors is None:
+            gen_col_group = None
+        rot_report = None if not do_rotate else {
             "mode": "all_columns_no_sweep",
             "construction": ("joint_multi_marker" if not nl_specs else
                              ("parameter_level" if not lc else "joint_multi_marker+parameter_level")),
@@ -520,6 +762,9 @@ def fit_nuts_multi(y, X, Z, subj, marker, XS, ZS, XQ, ZQ, T_surv, event,
             "n_rejected_condition_s": int(info["n_rejected_s"]),
             "dense_block_size": None,
             "center_absorbable": bool(center_absorbable and gen_reflectors is not None),
+            "column_groups": None if gen_col_group is None else [int(v) for v in gen_col_group],
+            "k_before_group_extension": k_before_groups,
+            "n_groups": int(G),
         }
 
     def _opt(name):
@@ -542,13 +787,20 @@ def fit_nuts_multi(y, X, Z, subj, marker, XS, ZS, XQ, ZQ, T_surv, event,
         gen_reflectors=gen_reflectors, center_absorbable=center_absorbable,
         nl_specs=nl_specs, n_markers=K,
         sigma_e_hn_scale=_opt("sigma_e_hn_scale"), sigma_b_hn_scale=_opt("sigma_b_hn_scale"),
-        n_sigma_p=len(sigma_p_names), n_groups=G, group_cols=gcols)
+        n_sigma_p=len(sigma_p_names), n_groups=G, group_cols=gcols,
+        gen_col_group=gen_col_group,
+        fixed_sigma_b=_opt("fixed_sigma_b"), fixed_sigma_b_grp=_opt("fixed_sigma_b_grp"),
+        centered_re=centered_re)
 
     dense_blocks = []
     if gen_reflectors is not None and control.get("dense_mass_generator_beta", True) is not False:
         dense_blocks.append(("beta", "b_gen_W" if center_absorbable else "b_gen_U"))
         if rot_report is not None:
             rot_report["dense_block_size"] = int(P + gen_reflectors.shape[1] * Q)
+    if gen_reflectors is None and control.get("dense_mass_beta", False) is True:
+        # control arm for the benchmarks: no rotation, but a dense mass on
+        # beta alone (is the gain the rotation, or dense adaptation?)
+        dense_blocks.append(("beta",))
     if baseline_hazard == "spline" and spline_prior == "penalized" and \
             control.get("dense_mass_spline", True) is not False:
         dense_blocks.append(("W01", "z_step"))
@@ -579,8 +831,11 @@ def fit_nuts_multi(y, X, Z, subj, marker, XS, ZS, XQ, ZQ, T_surv, event,
     init_params, init_report = None, None
     if init_mode == "map":
         try:
-            init_params, init_report = _map_init(model, model_kwargs, seed, nc,
-                                                 jitter=float(control.get("init_jitter", 0.05)))
+            init_params, init_report = _map_init(
+                model, model_kwargs, seed, nc,
+                jitter=float(control.get("init_jitter", 0.05)),
+                dispersion=float(control.get("init_dispersion", 1.0)),
+                max_sd=float(control.get("init_max_sd", 1.0)))
         except Exception as e:                      # fall back to the default start
             init_params, init_report = None, {"used": False, "error": str(e)}
 
@@ -589,9 +844,24 @@ def fit_nuts_multi(y, X, Z, subj, marker, XS, ZS, XQ, ZQ, T_surv, event,
                 num_samples=int(control.get("num_samples", 1000)),
                 num_chains=int(control.get("num_chains", 1)),
                 progress_bar=bool(control.get("progress_bar", False)))
+    want_trace = bool(control.get("return_warmup_trace", False))
+    count_warm = bool(control.get("count_warmup_steps", False)) or want_trace
+    warm = None
     start = time.perf_counter()
-    mcmc.run(jax.random.PRNGKey(seed), extra_fields=("num_steps", "diverging"),
-             init_params=init_params, **model_kwargs)
+    if count_warm:
+        # Warm-up and sampling as two calls (the same algorithm), so the
+        # leapfrog steps of the warm-up are counted too: gradients per fit.
+        wf = ("num_steps", "diverging") + (("potential_energy", "adapt_state.step_size")
+                                            if want_trace else ())
+        mcmc.warmup(jax.random.PRNGKey(seed), extra_fields=wf,
+                    collect_warmup=True, init_params=init_params, **model_kwargs)
+        xw = mcmc.get_extra_fields(group_by_chain=True)
+        warm = {k_: np.asarray(v_) for k_, v_ in xw.items()}
+        mcmc.run(mcmc.post_warmup_state.rng_key, extra_fields=("num_steps", "diverging"),
+                 **model_kwargs)
+    else:
+        mcmc.run(jax.random.PRNGKey(seed), extra_fields=("num_steps", "diverging"),
+                 init_params=init_params, **model_kwargs)
     jax.block_until_ready(mcmc.get_samples())
     elapsed = time.perf_counter() - start
 
@@ -600,11 +870,45 @@ def fit_nuts_multi(y, X, Z, subj, marker, XS, ZS, XQ, ZQ, T_surv, event,
         steps = np.asarray(xf["num_steps"]); div = np.asarray(xf["diverging"])
         mean_steps, max_steps = float(steps.mean()), float(steps.max())
         n_div, div_rate = int(div.sum()), float(div.mean())
+        n_grad_sampling = int(steps.sum())
     except Exception:
         mean_steps = max_steps = None
         n_div = div_rate = None
+        n_grad_sampling = None
+    # Per chain: divergences, mean leapfrog steps and the adapted step size, so
+    # a chain that got stuck (all its draws divergent, a collapsed step size)
+    # is visible rather than only an R-hat.
+    by_chain = None
+    try:
+        xc = mcmc.get_extra_fields(group_by_chain=True)
+        ss = np.atleast_1d(np.asarray(mcmc.last_state.adapt_state.step_size))
+        by_chain = {"n_divergences": [int(v) for v in np.asarray(xc["diverging"]).sum(axis=1)],
+                    "mean_num_steps": [float(v) for v in np.asarray(xc["num_steps"]).mean(axis=1)],
+                    "step_size": [float(v) for v in ss.reshape(-1)]}
+    except Exception:
+        pass
 
     raw = {k: np.asarray(v) for k, v in mcmc.get_samples(group_by_chain=False).items()}
+    adapt = None
+    if bool(control.get("return_adapt_state", False)):
+        # the adapted step size and inverse mass matrix (per chain; they are
+        # not changed after warm-up), to check that the two-call accounting
+        # of count_warmup_steps leaves the sampler unchanged
+        try:
+            ast_ = mcmc.last_state.adapt_state
+            imm = ast_.inverse_mass_matrix
+            adapt = {"step_size": np.asarray(ast_.step_size),
+                     "inverse_mass_matrix": {"+".join(k_) if isinstance(k_, tuple) else str(k_):
+                                             np.asarray(v_) for k_, v_ in dict(imm).items()}}
+        except Exception as e:
+            adapt = {"error": str(e)}
+    div_info = None
+    if want_div:
+        try:
+            div_info = _divergence_info(mcmc, raw, Q_diag, grp, G, gcols,
+                                        want_U=control.get("return_divergence_U", True) is not False)
+        except Exception as e:                       # diagnostics never break a fit
+            div_info = {"error": str(e)}
     block_mode = re_structure == "block"
     tr = _transform_draws(raw, A, B, block_mode, block_sizes)
     if re_structure == "diagonal":
@@ -691,7 +995,17 @@ def fit_nuts_multi(y, X, Z, subj, marker, XS, ZS, XQ, ZQ, T_surv, event,
                         "sampling_time_sec": elapsed, "mean_num_steps": mean_steps,
                         "max_num_steps": max_steps, "n_divergences": n_div,
                         "divergence_rate": div_rate, "warm_start": None,
-                        "init": init_report,
+                        "init": init_report, "by_chain": by_chain,
+                        "n_grad_sampling": n_grad_sampling,
+                        "n_grad_warmup": None if warm is None else int(warm["num_steps"].sum()),
+                        "n_div_warmup": None if warm is None else int(warm["diverging"].sum()),
+                        # per chain [chains, warm-up iterations]: where a stuck chain got stuck
+                        "warmup_trace": None if (warm is None or not want_trace) else
+                        {"potential_energy": warm["potential_energy"],
+                         "step_size": warm["adapt_state.step_size"],
+                         "num_steps": warm["num_steps"], "diverging": warm["diverging"]},
+                        "divergence_info": div_info,
+                        "adapt_state": adapt,
                         "ode_failures_at_draws": {sp["name"]: int(np.asarray(raw["ode_fail_%d" % j]).sum())
                                                   for j, sp in enumerate(nl_specs)
                                                   if "ode_fail_%d" % j in raw} or None,
@@ -771,7 +1085,7 @@ def evaluate_log_density_multi(y, X, Z, subj, marker, XS, ZS, XQ, ZQ, T_surv,
 
 
 def evaluate_backend(backend_data, params, gen_reflectors=None, center_absorbable=False,
-                     likelihood_only=False, grad_wrt=None):
+                     likelihood_only=False, grad_wrt=None, gen_col_group=None):
     """Log density of the model fit_nuts_multi() builds from backend_data
     (fit$backend_data with control$return_backend_data = TRUE), at one point.
 
@@ -813,7 +1127,8 @@ def evaluate_backend(backend_data, params, gen_reflectors=None, center_absorbabl
         spline_prior="independent", re_structure=re_structure,
         gen_reflectors=gen_reflectors, center_absorbable=bool(center_absorbable),
         nl_specs=nl_specs, n_markers=len(sigma_e_names), n_sigma_p=n_sp,
-        n_groups=G_, group_cols=gcols_)
+        n_groups=G_, group_cols=gcols_,
+        gen_col_group=None if gen_col_group is None else np.asarray(gen_col_group, int))
     pr = {k: jnp.asarray(np.asarray(v, float)) for k, v in dict(params).items()
           if k not in ("b_std", "L_corr")}
     Lc = np.asarray(params["L_corr"], float).reshape(Q, Q)
@@ -834,7 +1149,14 @@ def evaluate_backend(backend_data, params, gen_reflectors=None, center_absorbabl
     else:
         Vg = np.asarray(gen_reflectors, float); kg = int(Vg.shape[1])
         UV = _apply_reflectors(Vg, Bs, transpose=True)
-        if center_absorbable:
+        if center_absorbable and G_ > 1:
+            sb = np.asarray(params["sigma_b"], float).reshape(-1)
+            Sg = np.tile(sb[None, :], (G_, 1))
+            Sg[1:, gcols_] = np.asarray(params["sigma_b_grp"], float).reshape(G_ - 1, len(gcols_))
+            cg = np.asarray(gen_col_group, int)
+            pr["b_gen_W"] = jnp.asarray(np.stack([(Sg[cg[c]][:, None] * Lc) @ UV[c]
+                                                  for c in range(kg)]))
+        elif center_absorbable:
             Lfull = np.asarray(params["sigma_b"], float).reshape(-1)[:, None] * Lc
             pr["b_gen_W"] = jnp.asarray(UV[:kg] @ Lfull.T)
         else:

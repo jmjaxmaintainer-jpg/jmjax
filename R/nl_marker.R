@@ -60,7 +60,10 @@
 #' @param params Named list of one-sided formulas, one per parameter, with
 #'   its subject-level covariates (e.g. \code{list(ks = ~ arm, kg = ~ arm)});
 #'   parameters not listed get \code{~ 1}. Covariates are looked up in
-#'   \code{data_surv} first, then in the marker's data (first row per subject).
+#'   \code{data_surv} first, then in the marker's data, where they must be
+#'   constant within subject: time-varying parameter covariates are not
+#'   supported (the absorbable directions would need one constant shift per
+#'   subject for all times).
 #' @param random Names of the parameters with a random effect. Default: all.
 #' @param transform Named character vector of per-parameter transformations
 #'   (\code{"exp"}, \code{"expit"}, \code{"identity"}). Default: \code{exp},
@@ -94,10 +97,26 @@
 #'   markers a separate SD in each group, with a common correlation; restrict
 #'   it with \code{list(var = "arm", effects = c("sld:ks", "sld:kg"))}. The
 #'   extra SDs are reported as \code{sigma_b<j>_<level>} (\code{sigma_b<j>}
-#'   is the first level's). The rotation stays exact, and its basis is
-#'   extended by the group indicators so that it still contains every
-#'   standardized absorbable shift (unchanged when the grouping variable is
-#'   itself a covariate of the parameters).
+#'   is the first level's). The rotation is exact for any basis. For the
+#'   absorbable directions to stay inside the rotated block (Lemma 1), the
+#'   basis must contain \eqn{a \circ 1_g} for every absorbable \eqn{a} and
+#'   every group \eqn{g}: it is extended to the smallest subspace closed
+#'   under the group indicators (the orthonormalized columns of
+#'   \eqn{D_g Q} over all groups), and \code{fit$convergence$orthogonalize$rotation}
+#'   reports \code{k_before_group_extension} and \code{k}. With SDs by arm and
+#'   parameters on \code{~ arm}, \eqn{\mathrm{span}\{1, \mathrm{arm}\}} is
+#'   already closed (k stays 2); with \code{age} on a parameter and SDs by
+#'   arm it is not (k grows); a 3-level site that is not in the design takes
+#'   k from 2 to 6. \code{control$center_absorbable = TRUE} works with
+#'   group SDs (each basis column then lies inside one group and is centred
+#'   with that group's factor).
+#' @section ODE markers and the cumulative hazard:
+#'   The cumulative hazard is computed by Gauss-Legendre quadrature over each
+#'   subject's follow-up, from the trajectory saved at the nodes.
+#'   \code{control$cumhaz = "ode"} integrates it as an extra state of a
+#'   single ODE marker with the Weibull baseline instead; quadrature stays
+#'   the default because a Weibull shape below 1 makes \eqn{h_0(0)} infinite
+#'   at the state's starting point, and because it is simpler.
 #' @section Priors and initialization:
 #'   Weakly informative, on the parameters' model scale: for an \code{exp}
 #'   parameter's intercept, \eqn{N(\log c, 2^2)} with \eqn{c} the median
@@ -107,8 +126,13 @@
 #'   half-normal(1); \code{sigma} half-normal(0.5) (proportional and log
 #'   error) or half-normal(sd(y)) (additive). Override with
 #'   \code{control$beta_prior_mean} / \code{beta_prior_sd} (full vectors in
-#'   the order of the fixed effects). NUTS starts from the posterior mode
-#'   (\code{control$init = "map"}, the default with nonlinear markers).
+#'   the order of the fixed effects). The chains start dispersed around the
+#'   posterior mode (\code{control$init = "map"}, the default with nonlinear
+#'   markers): each from an independent draw of the Laplace approximation at
+#'   the mode (\code{control$init_dispersion}, default 1, scales it;
+#'   \code{control$init_max_sd}, default 1, caps every direction's SD on the
+#'   unconstrained scale), so that R-hat compares chains started apart;
+#'   \code{fit$convergence$init} reports the search and the dispersion used.
 #' @examples
 #' nl_marker(sld ~ sf, params = list(ks = ~ arm, kg = ~ arm))
 #' @export
@@ -196,6 +220,9 @@ print.jmjax_nl_marker <- function(x, ...) {
     if (v %in% names(sd_ord)) { sub[[v]] <- sd_ord[[v]]; next }
     if (!v %in% names(d)) stop("covariate '", v, "' of marker '", m, "' not found in ",
                                "data_surv or the marker's data.", call. = FALSE)
+    nv <- tapply(d[[v]], d[[id_var]], function(x) length(unique(x[!is.na(x)])))
+    if (any(nv > 1L)) stop("covariate '", v, "' of marker '", m, "' varies within subject; ",
+                           "time-varying parameter covariates are not supported.", call. = FALSE)
     first <- d[!duplicated(d[[id_var]]), , drop = FALSE]
     sub[[v]] <- first[[v]][match(subj_ids, first[[id_var]])]
     if (anyNA(sub[[v]])) stop("covariate '", v, "' is missing for some subjects.", call. = FALSE)

@@ -55,7 +55,13 @@ test_that("a Stein-Fojo marker fits, with the parameter-level rotation and MAP s
   expect_identical(rot$construction, "parameter_level")
   expect_identical(as.integer(rot$k), 2L)                     # span{1, arm}
   expect_identical(as.integer(rot$dense_block_size), 11L)      # 5 + 2 x 3
-  expect_true(isTRUE(fit$convergence$init$used))
+  ini <- fit$convergence$init
+  expect_true(isTRUE(ini$used))
+  # the mode search must actually move (0.6.0 fix: before, a non-finite
+  # first trial step ended it at the prior-median start)
+  expect_lt(ini$neg_log_density, ini$neg_log_density_start - 1)
+  expect_gt(as.integer(ini$descent_iters), 1L)
+  expect_identical(length(fit$convergence$by_chain$step_size), 1L)
   pc <- fit$convergence$nl_param_corr$sld
   expect_true(all(c("bsld~ks", "bsld~kg", "ks~kg") %in% names(pc)))
   expect_identical(names(VarCorr(fit)$sd), c("sld:bsld", "sld:ks", "sld:kg"))
@@ -307,4 +313,66 @@ test_that("re_sd_by: per-arm SDs, exact rotation, basis extended only when neede
   ld0 <- be$multi_model$evaluate_backend(bd, p0)
   ld1 <- be$multi_model$evaluate_backend(bd, p0, gen_reflectors = V)
   expect_lt(abs(ld0 - ld1), 1e-10 * max(1, abs(ld0)))
+
+  # center_absorbable with group SDs: group-blocked basis (one group per
+  # column), W_c = L_g(c) U_c; the density is the unrotated one minus
+  # sum_c log det L_g(c) (L_corr = I here, so log det L_g = sum log S_g).
+  ext <- reticulate::py_get_attr(be$multi_model, "_extend_by_groups")(
+    Qb, as.integer(unlist(bd$re_group)), blocked = TRUE)
+  Qe <- ext[[1]]; cg <- as.integer(ext[[2]])
+  expect_identical(ncol(Qe), 2L)
+  Ve <- reticulate::py_get_attr(be$multi_model, "_householder_reflectors")(Qe)
+  ld2 <- be$multi_model$evaluate_backend(bd, p0, gen_reflectors = Ve,
+                                         center_absorbable = TRUE, gen_col_group = cg)
+  S <- rbind(p0$sigma_b, p0$sigma_b)
+  S[2, as.integer(unlist(bd$re_group_cols)) + 1L] <- p0$sigma_b_grp
+  logdet <- sum(vapply(cg, function(g) sum(log(S[g + 1L, ])), numeric(1)))
+  expect_lt(abs((ld0 - logdet) - ld2), 1e-9 * max(1, abs(ld0)))
+  f3 <- sf_fit(sim, control = ctl(re_sd_by = list(var = "arm", effects = c("sld:ks", "sld:kg")),
+                                  center_absorbable = TRUE))
+  rot <- f3$convergence$orthogonalize$rotation
+  expect_true(isTRUE(rot$center_absorbable))
+  expect_identical(as.integer(rot$k), 2L)
+  expect_identical(as.integer(rot$k_before_group_extension), 2L)
+  expect_length(unlist(rot$column_groups), 2L)
+})
+
+test_that("benchmark controls: gradients, divergence info, dense beta, fixed SDs, centred, dispersed starts", {
+  skip_if_no_backend()
+  sim <- simulate_sf_os(n = 50, seed = 21)
+  ctl <- function(...) nl_ctrl(num_warmup = 20, num_samples = 20, num_chains = 2,
+                               re_structure = "diagonal",
+                               re_sd_by = list(var = "arm", effects = c("sld:ks", "sld:kg")),
+                               count_warmup_steps = TRUE, return_divergence_info = TRUE, ...)
+  f <- sf_fit(sim, control = ctl())
+  cv <- f$convergence
+  expect_gt(cv$n_grad_warmup, 0); expect_gt(cv$n_grad_sampling, 0)
+  di <- cv$divergence_info
+  expect_length(di$diverging, 40L); expect_length(di$num_steps, 40L)
+  expect_identical(dim(di$U), c(40L, 2L, 3L))
+  expect_true(isTRUE(cv$init$dispersed))
+  fa <- sf_fit(sim, control = ctl(rotate_absorbable = FALSE, dense_mass_beta = TRUE))
+  expect_identical(dim(fa$convergence$divergence_info$U), c(40L, 2L, 3L))   # unrotated, same basis
+  ff <- sf_fit(sim, control = ctl(fixed_sigma_b = c(0.3, 0.4, 0.4), fixed_sigma_b_grp = c(0.2, 0.5)))
+  expect_equal(unique(round(unlist(ff$posterior_samples$sigma_b1_1), 12)), 0.2)
+  fc <- sf_fit(sim, control = ctl(rotate_absorbable = FALSE, centered_re = TRUE))
+  expect_true(all(is.finite(unlist(fc$estimates))))
+  expect_error(sf_fit(sim, control = ctl(centered_re = TRUE)), "rotate_absorbable = FALSE")
+  f0 <- sf_fit(sim, control = ctl(init_dispersion = 0))
+  expect_false(isTRUE(f0$convergence$init$dispersed))
+})
+
+test_that("collapsed parameterization (proof of concept) runs and checks closure", {
+  skip_if_no_backend()
+  sim <- simulate_sf_os(n = 50, seed = 22)
+  f <- sf_fit(sim, control = nl_ctrl(num_warmup = 2, num_samples = 2, re_structure = "diagonal",
+                                     re_sd_by = list(var = "arm", effects = c("sld:ks", "sld:kg")),
+                                     return_backend_data = TRUE))
+  jmjax:::.get_backend()
+  K <- reticulate::import("jmjax_backend._poc_collapsed")
+  o <- K$fit_collapsed(f$backend_data, num_warmup = 30L, num_samples = 30L, num_chains = 1L, seed = 1L)
+  expect_identical(dim(o$beta), c(30L, 5L))
+  expect_lt(o$closure_residual, 1e-8)
+  expect_identical(as.integer(unlist(o$k)), c(1L, 2L, 2L))   # bsld collapses its intercept only
+  expect_true(all(is.finite(o$beta)))
 })

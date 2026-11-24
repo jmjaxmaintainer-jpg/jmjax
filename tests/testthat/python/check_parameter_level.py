@@ -23,6 +23,14 @@ and, where it says so, against the note's reference construction:
  7. Several markers (a linear marker's time-grid basis and a nonlinear
     marker's parameter-level basis): the union is the sum of the two
     subspaces and Lemma 1 holds for it under a full L across markers.
+ 8. Random-effect SDs by group, with span(Q) extended by the indicators.
+ 9. The note v2's checks 6a-6c (Proposition 4) on the PACKAGE extension
+    absorbable._extend_by_groups, both bases (SVD and group-blocked): the
+    rule is closure of span(Q) under the group indicators, not whether the
+    grouping variable is in the design. 6a: span{1, arm}, SDs by arm:
+    closed, k stays 2. 6b: age on every parameter, SDs by arm: not closed,
+    k 3 -> 4 and the leak vanishes. 6c: a 3-level site not in the design:
+    k 2 -> 6. The blocked basis has every column inside one group.
 """
 import importlib.util
 import os
@@ -41,6 +49,7 @@ _spec.loader.exec_module(_mod)
 basis_param = _mod._absorbable_basis_param
 union_basis = _mod._union_basis
 basis_joint = _mod._absorbable_basis_joint
+extend_by_groups = _mod._extend_by_groups
 
 rng = np.random.default_rng(20261118)
 N = 40
@@ -265,6 +274,47 @@ l_ext = leak_g(Qx, study, g1)
 ok &= report(f"8. SDs by group: by arm leak {l_arm:.1e}; by study {l_study:.1e} with span(Q), "
              f"{l_ext:.1e} with the extended basis (k = {Qx.shape[1]})",
              l_arm < 1e-10 and l_study > 1e-3 and l_ext < 1e-10 and Qx.shape[1] == 6)
+
+# 9. Note v2, checks 6a-6c, on the package's extension (both bases).
+def rand_L(qd):
+    A = rng.normal(size=(qd, qd))
+    return np.linalg.cholesky(A @ A.T + 0.1 * np.eye(qd))
+
+def leak_fixed(Q, gens, groups, Ls):
+    worst = 0.0
+    for d, D in gens:
+        S = np.vstack([np.asarray(D)[i] @ np.linalg.inv(Ls[groups[i]].T) for i in range(N)])
+        worst = max(worst, np.linalg.norm(S - Q @ (Q.T @ S)))
+    return worst
+
+def one_group_per_column(Q, groups, cg):
+    return all(np.abs(Q[groups != cg[c], c]).max(initial=0.0) < 1e-12 for c in range(Q.shape[1]))
+
+g_arm = arm.astype(int)
+L_arm = [rand_L(3), rand_L(3)]
+res9 = []
+for blocked in (False, True):
+    Qa, cga = extend_by_groups(Q1, g_arm, blocked=blocked)              # 6a
+    X6 = np.array([np.kron(np.eye(3), np.array([[1.0, arm[i], age[i]]])) for i in range(N)])
+    Q6, g6, _ = pkg(X6, Z1)
+    Q6e, cg6 = extend_by_groups(Q6, g_arm, blocked=blocked)              # 6b
+    site = rng.integers(0, 3, N)
+    L_site = [rand_L(3) for _ in range(3)]
+    X6c = np.array([np.kron(np.eye(3), np.array([[1.0, w[i]]])) for i in range(N)])
+    Q6c, g6c, _ = pkg(X6c, Z1)
+    Q6ce, cg6c = extend_by_groups(Q6c, site, blocked=blocked)            # 6c
+    c_a = Qa.shape[1] == 2 and same_span(Qa, Q1) and leak_fixed(Qa, g1, g_arm, L_arm) < 1e-10
+    l6, l6e = leak_fixed(Q6, g6, g_arm, L_arm), leak_fixed(Q6e, g6, g_arm, L_arm)
+    c_b = Q6.shape[1] == 3 and Q6e.shape[1] == 4 and l6 > 1e-3 and l6e < 1e-10
+    l6c, l6ce = leak_fixed(Q6c, g6c, site, L_site), leak_fixed(Q6ce, g6c, site, L_site)
+    c_c = Q6c.shape[1] == 2 and Q6ce.shape[1] == 6 and l6c > 1e-3 and l6ce < 1e-10
+    c_blk = (not blocked) or (one_group_per_column(Qa, g_arm, cga)
+                              and one_group_per_column(Q6e, g_arm, cg6)
+                              and one_group_per_column(Q6ce, site, cg6c))
+    ok &= report(f"9. note v2 6a-6c ({'blocked' if blocked else 'SVD'} basis): 6a k = {Qa.shape[1]}; "
+                 f"6b k {Q6.shape[1]} -> {Q6e.shape[1]}, leak {l6:.2f} -> {l6e:.1e}; "
+                 f"6c k {Q6c.shape[1]} -> {Q6ce.shape[1]}, leak {l6c:.2f} -> {l6ce:.1e}",
+                 c_a and c_b and c_c and c_blk)
 
 print("ALL PASS" if ok else "SOME CHECKS FAILED")
 raise SystemExit(0 if ok else 1)

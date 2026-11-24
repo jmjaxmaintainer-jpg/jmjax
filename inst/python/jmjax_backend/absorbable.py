@@ -731,3 +731,50 @@ def _absorbable_basis_param(Xpsi, Z, tol=1e-8, verify_tol=1e-9):
         info["k"] = int(Q.shape[1])
     return Q, info
 
+
+
+def _extend_by_groups(Q, groups, blocked=False, tol=1e-8):
+    """Lemma 1 with covariance factors that differ by subject group
+    (theory note v2, Proposition 4).
+
+    With group-specific factors L_g, an invariant shift a * c' of the random
+    effects (a in span(Q), one subject vector per generator) is, on the
+    standardized scale, sum_g (a o 1_g) c' L_g^{-T}. Localization therefore
+    needs span(Q) to contain every product a o 1_g; the rotation itself is
+    exact for any fixed basis (the standardized rows stay iid N(0, I)).
+
+    The rule is closure of span(Q) under multiplication by the group
+    indicators, not whether the grouping variable is in the design:
+    span{1, arm} with factors by arm is closed (k unchanged); age on a
+    random-effect parameter with factors by arm is not (k grows); a 3-level
+    site factor that is not in the design takes k from 2 to 6.
+
+    Returns (Q_ext, col_group). With blocked=False, Q_ext is an orthonormal
+    basis of span{a o 1_g} by SVD and col_group is None. With blocked=True
+    the basis is built group by group (the groups have disjoint support, so
+    span{a o 1_g : a, g} is the direct sum of the per-group spans) and
+    col_group[c] is the group of column c: every column lives inside one
+    group, which centre_absorbable needs to give each column one factor.
+    Both choices span the same subspace.
+    """
+    if Q is None:
+        return None, None
+    Q = np.asarray(Q, dtype=float)
+    g = np.asarray(groups, int).reshape(-1)
+    levels = np.unique(g)
+    if len(levels) <= 1:
+        return Q, (np.zeros(Q.shape[1], int) if blocked else None)
+    if not blocked:
+        return _union_basis([Q[:, [j]] * (g == lv)[:, None]
+                             for j in range(Q.shape[1]) for lv in levels], tol=tol), None
+    cols, grp = [], []
+    for lv in levels:
+        Qg = _union_basis([Q * (g == lv)[:, None]], tol=tol)
+        if Qg is None:
+            continue
+        Qg = Qg * (g == lv)[:, None]                 # exact zeros outside the group
+        Qg, _ = np.linalg.qr(Qg)
+        cols.append(Qg); grp += [int(lv)] * Qg.shape[1]
+    if not cols:
+        return None, None
+    return np.ascontiguousarray(np.concatenate(cols, axis=1)), np.asarray(grp, int)
