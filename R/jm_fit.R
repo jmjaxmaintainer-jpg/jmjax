@@ -500,7 +500,11 @@
 #'   at their mean); for MCMC fits the time variable is also rescaled
 #'   first (\code{control$scale_time}, \code{"auto"} by default). A
 #'   user-supplied \code{control$beta_prior_mean} or
-#'   \code{control$beta_prior_sd} is read on that same scale. Coefficients,
+#'   \code{control$beta_prior_sd} is read on the ORIGINAL scale of the
+#'   coefficients (since 0.6.0; before, on the internal one): it is carried
+#'   over to the rescaled time exactly, and standardization is then off
+#'   unless set explicitly (an independent prior cannot be carried over
+#'   through it, and the fit stops if both are asked for). Coefficients,
 #'   posterior draws, \code{vcov()} and intervals are reported on the
 #'   original scale. So turning standardization off changes the prior on
 #'   the original-scale coefficients (from independence on the
@@ -1040,6 +1044,21 @@ jm_fit <- function(long_formula,
   # data_long FIRST takes the snapshot, and the back-transformation
   # recovers ONE projection covering both.
   .data_long_raw <- NULL
+  # A user-supplied prior on beta is read on the ORIGINAL scale (0.6.0;
+  # before, it applied to the internal coefficients). Time scaling maps
+  # each coefficient by a factor, which transforms an independent normal
+  # prior exactly; standardization mixes the intercept with the covariates'
+  # coefficients, which no independent normal prior on the internal scale
+  # can reproduce. So with such a prior, standardization is off unless it
+  # was asked for explicitly (then the fit stops below with an explanation).
+  .user_beta_prior <- method %in% c("spline-PH-mcmc", "weibull-PH-mcmc") &&
+    (!is.null(control$beta_prior_mean) || !is.null(control$beta_prior_sd))
+  if (.user_beta_prior && is.null(control$standardize_covariates)) {
+    control$standardize_covariates <- FALSE
+    .jmjax_inform(control, "jm_bayes(): control$beta_prior_mean / beta_prior_sd are on the ",
+                  "original scale of the coefficients, so covariates in long_formula are ",
+                  "not standardized for this fit.")
+  }
   if (isTRUE(control$standardize_covariates %||% TRUE)) {
     .lf_vars <- all.vars(long_formula)
     .response <- .lf_vars[1]
@@ -1343,6 +1362,33 @@ jm_fit <- function(long_formula,
           .scale_time_status <- sprintf("applied (c = %.6g)", .c)
         }
       }
+    }
+  }
+
+  # ---- a user-supplied beta prior, from the original to the internal scale
+  if (.user_beta_prior && (!is.null(.std_info) || !is.null(.time_scale))) {
+    .lf_r <- if (!is.null(.time_scale)) .time_scale$long_formula_orig else long_formula
+    .dl_r <- if (!is.null(.data_long_raw)) .data_long_raw else data_long
+    .Xo <- stats::model.matrix(.lf_r, stats::model.frame(.lf_r, data = .dl_r))
+    .Xs <- stats::model.matrix(long_formula, stats::model.frame(long_formula, data = data_long))
+    .Ap <- tryCatch(qr.solve(.Xo, .Xs), error = function(e) NULL)   # beta_orig = A beta_internal
+    if (is.null(.Ap) || max(abs(.Xo %*% .Ap - .Xs)) > 1e-6 * max(1, max(abs(.Xs))) ||
+        !.is_diagonal(.Ap)) {
+      stop("control$beta_prior_mean / beta_prior_sd are read on the original scale, but ",
+           "with standardize_covariates = TRUE the internal coefficients mix the ",
+           "intercept with the covariates' coefficients, so an independent normal prior ",
+           "cannot be carried over. Leave standardize_covariates unset (it is then off ",
+           "for fits with a user prior on beta) or set it to FALSE.", call. = FALSE)
+    }
+    .d <- diag(as.matrix(.Ap))
+    for (.nm in c("beta_prior_mean", "beta_prior_sd")) {
+      if (is.null(control[[.nm]])) next
+      if (length(control[[.nm]]) != length(.d))
+        stop("control$", .nm, " has length ", length(control[[.nm]]), "; the model has ",
+             length(.d), " fixed effects (", paste(colnames(.Xo), collapse = ", "), ").",
+             call. = FALSE)
+      control[[.nm]] <- if (.nm == "beta_prior_mean") control[[.nm]] / .d else
+        control[[.nm]] / abs(.d)
     }
   }
 

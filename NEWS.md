@@ -1,3 +1,29 @@
+# jmjax 0.6.0 (development)
+
+## Changes in behaviour
+
+* A user-supplied prior on the fixed effects (`control$beta_prior_mean`,
+  `beta_prior_sd`) is now read on the original scale of the coefficients.
+  Before, it applied to the internal ones, so with the default time
+  scaling a slope prior of 0.3 meant 0.3 / max(time). It is carried over
+  the internal time scaling exactly; covariate standardization is off for
+  such fits unless set explicitly (an independent prior cannot be carried
+  through it, and the fit then stops with an explanation).
+
+## Bug fixes (found by the cookbook)
+
+* `area()` and `area_avg()` associations failed with a longitudinal
+  covariate besides time (`y ~ time + age`): "object 'age' not found".
+* A formula given as `functional_forms` for nonlinear markers only was
+  silently ignored (they kept `"value"`); it is now refused with a message.
+* `nl_marker(inputs = ...)` for ODE markers stopped every fit.
+
+## Documentation
+
+* `inst/examples/cookbook`: 14 runnable recipes, one feature each, with a
+  runner (`run_all.R`); `vignette("jmjax-cookbook")` shows them with their
+  outputs.
+
 # jmjax 0.5.1
 
 ## Paper-grade multi-marker benchmarks

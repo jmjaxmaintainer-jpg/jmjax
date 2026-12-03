@@ -214,7 +214,11 @@
       max(abs(unlist(lapply(dls, function(d) d[[time_var]]))), na.rm = TRUE)
     if (!is.finite(c_time) || c_time <= 0) c_time <- 1
   }
-  do_std <- !isFALSE(control$standardize_covariates)
+  # A user prior on beta is on the original scale (see ?jm_fit, Covariate
+  # standardization): standardization is then off unless asked for.
+  user_beta_prior <- !is.null(control$beta_prior_mean) || !is.null(control$beta_prior_sd)
+  do_std <- if (user_beta_prior) isTRUE(control$standardize_covariates) else
+    !isFALSE(control$standardize_covariates)
   internal_data <- function(m, scale_on) {
     d <- dls[[m]]
     if (!scale_on || is_nl[[m]]) return(d)
@@ -410,8 +414,26 @@
          "is not supported with them (override with control$beta_prior_mean / ",
          "beta_prior_sd instead).", call. = FALSE)
   }
-  for (nm in c("beta_prior_mean", "beta_prior_sd")) {
-    if (!is.null(control[[nm]])) ctl_py[[nm]] <- control[[nm]]
+  # A user prior on beta is read on the original scale; the internal
+  # coefficients are beta_orig = A beta_internal (time / c and, if asked
+  # for, standardized covariates), so an independent normal prior carries
+  # over exactly when A is diagonal.
+  if (user_beta_prior) {
+    if (!.is_diagonal(A_all)) {
+      stop("control$beta_prior_mean / beta_prior_sd are read on the original scale, but ",
+           "with standardize_covariates = TRUE the internal coefficients mix the ",
+           "intercept with the covariates' coefficients, so an independent normal prior ",
+           "cannot be carried over. Leave standardize_covariates unset or set it to FALSE.",
+           call. = FALSE)
+    }
+    dA <- diag(as.matrix(A_all))
+    for (nm in c("beta_prior_mean", "beta_prior_sd")) {
+      if (is.null(control[[nm]])) next
+      if (length(control[[nm]]) != P)
+        stop("control$", nm, " has length ", length(control[[nm]]), "; the model has ", P,
+             " fixed effects (", paste(beta_names, collapse = ", "), ").", call. = FALSE)
+      ctl_py[[nm]] <- if (nm == "beta_prior_mean") control[[nm]] / dA else control[[nm]] / abs(dA)
+    }
   }
   if (any(prefit == "diagonal")) {
     message("jm_bayes(): the lme() pre-fit used a diagonal random-effects covariance ",

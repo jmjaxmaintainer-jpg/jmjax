@@ -470,18 +470,18 @@ print(VarCorr(fns))
 look_at("the spline knots are chosen on the longitudinal data and reused at the event times")
 
 section("Overriding the fixed-effect prior (deliberately tight, to see it act)")
-prior_fit <- function(...) jm_bayes(y ~ time, survival::Surv(time, event) ~ trt, sim$data_long,
-  sim$data_surv, id_var = "id", time_var = "time", baseline = "weibull",
+prior_fit <- function(...) jm_bayes(y ~ time + age, survival::Surv(time, event) ~ trt,
+  sim$data_long, sim$data_surv, id_var = "id", time_var = "time", baseline = "weibull",
   random_formula = ~ time, chains = 2, warmup = 300, samples = 300, seed = 4,
-  control = list(beta_prior_mean = c(2, 0.3), beta_prior_sd = c(0.01, 0.01), ...))
+  control = list(beta_prior_mean = c(2, 0.3, 0.2), beta_prior_sd = c(0.01, 0.01, 0.01), ...))
 b_of <- function(f) { e <- unlist(coef(f)); round(e[grep("^beta", names(e))], 3) }
-print(rbind(`scale_time = "auto" (default)` = b_of(prior_fit()),
-            `scale_time = FALSE` = b_of(prior_fit(scale_time = FALSE))))
-cat("max follow-up time:", round(max(sim$data_long$time), 2), "\n")
-look_at("user priors win over the empirical-Bayes defaults, but they are read on the INTERNAL")
-look_at("scale: by default time is divided by its maximum before sampling, so a slope prior")
-look_at("of 0.3 there is 0.3 / max(time) on your scale. With scale_time = FALSE (and")
-look_at("standardize_covariates = FALSE when there are covariates) it is your scale. See ?jm_fit")
+fp <- prior_fit(verbose = TRUE)
+print(b_of(fp))
+cat("time scaling:", fp$scale_time_status, "\n")
+look_at("the estimates sit at the prior means 2, 0.3, 0.2 (truth 1, 0.3, 0.2): user priors win")
+look_at("over the empirical-Bayes defaults, and are read on YOUR scale - even though time is")
+look_at("rescaled internally - since jmjax 0.6.0. Covariates are then not standardized (the")
+look_at("verbose message above), since an independent prior cannot be carried through that")
 ```
 
 Output:
@@ -509,14 +509,16 @@ splines::ns(time, 2)2 2.101 0.22 0.93
   -> look at: the spline knots are chosen on the longitudinal data and reused at the event times
 
 ==== Overriding the fixed-effect prior (deliberately tight, to see it act) ====
-                              beta_0 beta_1
-scale_time = "auto" (default)  1.990  0.050
-scale_time = FALSE             1.988  0.297
-max follow-up time: 6 
-  -> look at: user priors win over the empirical-Bayes defaults, but they are read on the INTERNAL
-  -> look at: scale: by default time is divided by its maximum before sampling, so a slope prior
-  -> look at: of 0.3 there is 0.3 / max(time) on your scale. With scale_time = FALSE (and
-  -> look at: standardize_covariates = FALSE when there are covariates) it is your scale. See ?jm_fit
+jm_bayes(): control$beta_prior_mean / beta_prior_sd are on the original scale of the coefficients, so covariates in long_formula are not standardized for this fit.
+jmjax: sampling 2 chain(s) x 600 iterations (300 warmup + 300 draws)...
+jmjax: warm start used the CONSERVATIVE seed (full seed scored 6512.5 vs 6511.0): alpha starts at zero with a flat baseline hazard, as in JMbayes2; the longitudinal block and survival covariates still come from the pre-fits.
+beta_0 beta_1 beta_2 
+ 1.988  0.297  0.199 
+time scaling: applied (c = 6) 
+  -> look at: the estimates sit at the prior means 2, 0.3, 0.2 (truth 1, 0.3, 0.2): user priors win
+  -> look at: over the empirical-Bayes defaults, and are read on YOUR scale - even though time is
+  -> look at: rescaled internally - since jmjax 0.6.0. Covariates are then not standardized (the
+  -> look at: verbose message above), since an independent prior cannot be carried through that
 ```
 
 ## 05 Several longitudinal markers {#recipe-05}
@@ -1156,7 +1158,7 @@ beta_sld_emax_0      0.405    0.069 0.18719 -1.798
 sigma_e_sld          0.100    0.101 0.00329  0.411
 alpha_sld_log_value  0.600    0.518 0.40036 -0.205
 solver failures at the saved draws: 0 
-123 s; 100.0 leapfrog steps per draw
+125 s; 100.0 leapfrog steps per draw
   -> look at: the dose enters only through u (inputs); parameters default to the exp transform
 List of 1
  $ sld:List of 3

@@ -30,15 +30,15 @@ print(VarCorr(fns))
 look_at("the spline knots are chosen on the longitudinal data and reused at the event times")
 
 section("Overriding the fixed-effect prior (deliberately tight, to see it act)")
-prior_fit <- function(...) jm_bayes(y ~ time, survival::Surv(time, event) ~ trt, sim$data_long,
-  sim$data_surv, id_var = "id", time_var = "time", baseline = "weibull",
+prior_fit <- function(...) jm_bayes(y ~ time + age, survival::Surv(time, event) ~ trt,
+  sim$data_long, sim$data_surv, id_var = "id", time_var = "time", baseline = "weibull",
   random_formula = ~ time, chains = 2, warmup = 300, samples = 300, seed = 4,
-  control = list(beta_prior_mean = c(2, 0.3), beta_prior_sd = c(0.01, 0.01), ...))
+  control = list(beta_prior_mean = c(2, 0.3, 0.2), beta_prior_sd = c(0.01, 0.01, 0.01), ...))
 b_of <- function(f) { e <- unlist(coef(f)); round(e[grep("^beta", names(e))], 3) }
-print(rbind(`scale_time = "auto" (default)` = b_of(prior_fit()),
-            `scale_time = FALSE` = b_of(prior_fit(scale_time = FALSE))))
-cat("max follow-up time:", round(max(sim$data_long$time), 2), "\n")
-look_at("user priors win over the empirical-Bayes defaults, but they are read on the INTERNAL")
-look_at("scale: by default time is divided by its maximum before sampling, so a slope prior")
-look_at("of 0.3 there is 0.3 / max(time) on your scale. With scale_time = FALSE (and")
-look_at("standardize_covariates = FALSE when there are covariates) it is your scale. See ?jm_fit")
+fp <- prior_fit(verbose = TRUE)
+print(b_of(fp))
+cat("time scaling:", fp$scale_time_status, "\n")
+look_at("the estimates sit at the prior means 2, 0.3, 0.2 (truth 1, 0.3, 0.2): user priors win")
+look_at("over the empirical-Bayes defaults, and are read on YOUR scale - even though time is")
+look_at("rescaled internally - since jmjax 0.6.0. Covariates are then not standardized (the")
+look_at("verbose message above), since an independent prior cannot be carried through that")

@@ -18,7 +18,8 @@ build_area_channel(
   T_surv,
   t_quad,
   gk_weights_outer,
-  gk_order_inner = 10
+  gk_order_inner = 10,
+  baseline_covariates = NULL
 )
 }
 \arguments{
@@ -35,6 +36,10 @@ build_area_channel(
 
 \item{gk_order_inner}{Number of nodes for the INNER (nested) quadrature.
 Defaults to 10, matching the outer scheme.}
+
+\item{baseline_covariates}{Time-constant longitudinal covariates (one row
+per subject), as for \code{build_time_design()}; needed when
+\code{long_formula} has covariates besides time.}
 }
 \value{
 A list with \code{X_area_surv} (\code{[N_sub, p]}) and

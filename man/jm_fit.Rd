@@ -542,7 +542,11 @@ interface: every option of both approaches is documented here in full.
   at their mean); for MCMC fits the time variable is also rescaled
   first (\code{control$scale_time}, \code{"auto"} by default). A
   user-supplied \code{control$beta_prior_mean} or
-  \code{control$beta_prior_sd} is read on that same scale. Coefficients,
+  \code{control$beta_prior_sd} is read on the ORIGINAL scale of the
+  coefficients (since 0.6.0; before, on the internal one): it is carried
+  over to the rescaled time exactly, and standardization is then off
+  unless set explicitly (an independent prior cannot be carried over
+  through it, and the fit stops if both are asked for). Coefficients,
   posterior draws, \code{vcov()} and intervals are reported on the
   original scale. So turning standardization off changes the prior on
   the original-scale coefficients (from independence on the
