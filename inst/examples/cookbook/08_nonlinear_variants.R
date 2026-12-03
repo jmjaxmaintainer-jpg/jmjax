@@ -29,17 +29,18 @@ look_at("misspecified trajectories (expdecay cannot regrow) inflate the residual
 section("Observation models: proportional (default), additive, combined, log")
 for (err in c("additive", "combined", "log")) {
   f <- fit_nl(nl_marker(sld ~ gsf, params = list(ks = ~ arm, kg = ~ arm), error = err), "log_value")
-  cat(err, ": "); print(alpha_rows(f))
+  cat(err, ":\n"); print(alpha_rows(f))
 }
+look_at("additive sigma is in mm (the data are proportional, so it is a poor fit); log and")
+look_at("proportional sigma are both about 0.1, on the log and relative scales")
 look_at("combined adds sigma_p_sld (proportional part) to sigma_e_sld (additive part)")
 
-section("Associations: value, log_value + slope, time to growth, a parameter")
-f_a <- fit_nl(nl_marker(sld ~ gsf, params = list(ks = ~ arm, kg = ~ arm)), c("log_value", "slope"))
-print(alpha_rows(f_a))
-f_t <- fit_nl(nl_marker(sld ~ gsf, params = list(ks = ~ arm, kg = ~ arm)), "ttg")
-print(alpha_rows(f_t))
-f_k <- fit_nl(nl_marker(sld ~ gsf, params = list(ks = ~ arm, kg = ~ arm)), c("log_value", "kg"))
-print(alpha_rows(f_k))
+section("Associations: slope, log_value + time to growth, log_value + a parameter")
+gm <- nl_marker(sld ~ gsf, params = list(ks = ~ arm, kg = ~ arm))
+for (ff in list("slope", c("log_value", "ttg"), c("log_value", "kg"))) {
+  cat(paste(ff, collapse = " + "), ":\n"); print(alpha_rows(fit_nl(gm, ff)))
+}
+look_at("slope is in mm per year, so its alpha is per mm/yr; with the truth on log size it is small")
 look_at("each form adds alpha_sld_<form>; a parameter name (kg) links log kg itself, time-constant")
 
 section("Random effects on a subset of the parameters, other transforms")

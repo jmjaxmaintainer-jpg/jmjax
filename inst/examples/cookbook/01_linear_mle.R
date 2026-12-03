@@ -31,8 +31,14 @@ fit_s <- jm_mle(log_bili ~ year, survival::Surv(years, status2) ~ drug,
                 baseline = "spline", random_effects = "intercept",
                 control = list(n_interior_knots = 5, knot_placement = "quantile"))
 print(summary(fit_s))
-look_at("the spline coefficients replace log_lambda0/shape; compare logLik(fit_w) and logLik(fit_s)")
-print(c(weibull = as.numeric(logLik(fit_w)), spline = as.numeric(logLik(fit_s))))
+look_at("the spline coefficients W0, W1, ... replace log_lambda0 and shape")
+section("Weibull against spline, like for like (random intercept in both)")
+fit_w1 <- jm_mle(log_bili ~ year, survival::Surv(years, status2) ~ drug,
+                 data_long = pbc2, data_surv = pbc2.id, id_var = "id", time_var = "year",
+                 baseline = "weibull", random_effects = "intercept")
+print(c(weibull = AIC(fit_w1), spline = AIC(fit_s)))
+look_at("compare AICs only between fits with the same random effects: the random slope")
+look_at("(fit_w) changes the longitudinal likelihood far more than the baseline does")
 
 section("Try next")
 cat("  * baseline = 'spline' with knot_placement = 'equal' (JMbayes2's scheme)\n",

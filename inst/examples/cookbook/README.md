@@ -9,6 +9,9 @@ Run one:  `Rscript 07_nonlinear_sf.R`, or `source()` it in R.
 Run all:  `Rscript run_all.R` (each recipe in a fresh R process, with a
 summary; `COOKBOOK_ONLY=03,07` for a subset).
 Installed package: `system.file("examples/cookbook", package = "jmjax")`.
+Read them with their outputs: `vignette("jmjax-cookbook")` (built by
+`dev/make_cookbook_vignette.py` from these scripts and the logs of a run
+with `COOKBOOK_LOGDIR` set; rerun both after changing a recipe).
 
 | recipe | shows |
 |---|---|

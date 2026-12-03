@@ -24,7 +24,8 @@ fit <- jm_bayes(nl_marker(sld ~ claret, params = list(kd = ~ arm), random = c("b
                 control = list(re_structure = "diagonal"))
 compare(fit, sim$truth)
 cat("solver failures at the saved draws:", unlist(fit$convergence$ode_failures_at_draws), "\n")
-look_at("lambda is weakly identified with 3 years of follow-up: a wide beta_sld_lambda_0 is expected")
+look_at("the trajectory parameters are well determined; with 60 subjects the survival side")
+look_at("(alpha, shape, log_lambda0) is not: wide intervals there are expected, not a solver issue")
 
 section("sf (closed form) against sf_ode (the same model through the solver)")
 s2 <- sim_tumor_os(n = 60, seed = 11)

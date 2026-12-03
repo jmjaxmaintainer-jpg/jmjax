@@ -11,7 +11,7 @@ library(jmjax)
 h <- system.file("examples", "cookbook", "_helpers.R", package = "jmjax")
 if (!nzchar(h)) h <- file.path("inst", "examples", "cookbook", "_helpers.R")   # source tree
 source(h)
-sim <- sim_tumor_os(n = 150, seed = 7)
+sim <- sim_tumor_os(n = 250, seed = 7)
 m <- nl_marker(sld ~ sf, params = list(ks = ~ arm, kg = ~ arm), error = "proportional")
 print(m)
 

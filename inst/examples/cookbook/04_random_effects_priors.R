@@ -29,11 +29,16 @@ fns <- jm_bayes(y ~ splines::ns(time, 2) + age, survival::Surv(time, event) ~ tr
 print(VarCorr(fns))
 look_at("the spline knots are chosen on the longitudinal data and reused at the event times")
 
-section("Overriding the fixed-effect prior (here deliberately tight, to see it act)")
-fp <- jm_bayes(y ~ time, survival::Surv(time, event) ~ trt, sim$data_long, sim$data_surv,
-               id_var = "id", time_var = "time", baseline = "weibull",
-               random_formula = ~ time, chains = 2, warmup = 300, samples = 300, seed = 4,
-               control = list(beta_prior_mean = c(2, 0.3), beta_prior_sd = c(0.01, 0.01)))
-ep <- unlist(coef(fp)); print(ep[grep("^beta", names(ep))])
-look_at("the intercept pulled to the prior mean 2 (truth 1): user priors win over the")
-look_at("empirical-Bayes defaults; control$prior_set = 'legacy' gives jmjax's older priors")
+section("Overriding the fixed-effect prior (deliberately tight, to see it act)")
+prior_fit <- function(...) jm_bayes(y ~ time, survival::Surv(time, event) ~ trt, sim$data_long,
+  sim$data_surv, id_var = "id", time_var = "time", baseline = "weibull",
+  random_formula = ~ time, chains = 2, warmup = 300, samples = 300, seed = 4,
+  control = list(beta_prior_mean = c(2, 0.3), beta_prior_sd = c(0.01, 0.01), ...))
+b_of <- function(f) { e <- unlist(coef(f)); round(e[grep("^beta", names(e))], 3) }
+print(rbind(`scale_time = "auto" (default)` = b_of(prior_fit()),
+            `scale_time = FALSE` = b_of(prior_fit(scale_time = FALSE))))
+cat("max follow-up time:", round(max(sim$data_long$time), 2), "\n")
+look_at("user priors win over the empirical-Bayes defaults, but they are read on the INTERNAL")
+look_at("scale: by default time is divided by its maximum before sampling, so a slope prior")
+look_at("of 0.3 there is 0.3 / max(time) on your scale. With scale_time = FALSE (and")
+look_at("standardize_covariates = FALSE when there are covariates) it is your scale. See ?jm_fit")
