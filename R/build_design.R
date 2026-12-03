@@ -406,16 +406,20 @@ build_delta_channel <- function(long_formula, time_var, X_time_surv, X_time_quad
 #' @param gk_weights_outer Weights matching \code{t_quad}'s construction.
 #' @param gk_order_inner Number of nodes for the INNER (nested) quadrature.
 #'   Defaults to 10, matching the outer scheme.
+#' @param baseline_covariates Time-constant longitudinal covariates (one row
+#'   per subject), as for \code{build_time_design()}; needed when
+#'   \code{long_formula} has covariates besides time.
 #' @return A list with \code{X_area_surv} (\code{[N_sub, p]}) and
 #'   \code{X_area_quad} (\code{[N_sub, n_quad_outer, p]}).
 #' @keywords internal
 build_area_channel <- function(long_formula, time_var, T_surv, t_quad, gk_weights_outer,
-                                gk_order_inner = 10) {
+                                gk_order_inner = 10, baseline_covariates = NULL) {
   n_sub <- nrow(t_quad)
   n_quad_outer <- ncol(t_quad)
 
   # area(T_i): reuses the EXISTING outer quadrature grid directly.
-  X_time_quad_outer <- build_time_design(long_formula, time_var, t_quad)  # [N_sub, n_quad_outer, p]
+  X_time_quad_outer <- build_time_design(long_formula, time_var, t_quad,
+                                         baseline_covariates)  # [N_sub, n_quad_outer, p]
   p <- dim(X_time_quad_outer)[3]
 
   X_area_surv <- matrix(0, n_sub, p)
@@ -437,7 +441,8 @@ build_area_channel <- function(long_formula, time_var, T_surv, t_quad, gk_weight
   for (k in seq_len(n_quad_outer)) {
     s_k <- t_quad[, k]                          # [N_sub]
     u_inner_k <- outer(s_k, gk_inner$nodes)     # [N_sub, n_inner]
-    X_inner_k <- build_time_design(long_formula, time_var, u_inner_k)  # [N_sub, n_inner, p]
+    X_inner_k <- build_time_design(long_formula, time_var, u_inner_k,
+                                   baseline_covariates)  # [N_sub, n_inner, p]
     n_inner <- length(gk_inner$nodes)
     for (pp in seq_len(p)) {
       Xp <- matrix(X_inner_k[, , pp], nrow = n_sub, ncol = n_inner)

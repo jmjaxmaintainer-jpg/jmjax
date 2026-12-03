@@ -376,3 +376,38 @@ test_that("collapsed parameterization (proof of concept) runs and checks closure
   expect_identical(as.integer(unlist(o$k)), c(1L, 2L, 2L))   # bsld collapses its intercept only
   expect_true(all(is.finite(o$beta)))
 })
+
+test_that("a formula as the only functional_forms of nonlinear markers is refused, not ignored", {
+  skip_if_no_backend()
+  sim <- simulate_sf_os(n = 20, seed = 23)
+  expect_error(jm_bayes(nl_marker(sld ~ sf), survival::Surv(time, event) ~ 1, sim$data_long,
+                        sim$data_surv, id_var = "id", time_var = "time", baseline = "weibull",
+                        functional_forms = ~ value(sld), control = nl_ctrl()),
+               "character vector")
+})
+
+test_that("ODE inputs: per-subject rows reach u, and a model that ignores them is unchanged", {
+  # Found by the cookbook (recipe 11): with inputs, the parameter count was
+  # overwritten while building u, and the fit stopped in jm_fit_multi.
+  skip_if_no_ode()
+  be <- jmjax:::.get_backend()
+  f <- tempfile(fileext = ".py")
+  writeLines(c("import jax.numpy as jnp",
+               "def rhs(t, y, theta, u):",
+               "    return (theta[1] - theta[2] * jnp.exp(-theta[3] * t)) * y + 0.0 * jnp.sum(u)",
+               "def y0(theta, u):",
+               "    return jnp.atleast_1d(theta[0])"), f)
+  sim <- simulate_claret_os(n = 20, seed = 24)
+  inp <- data.frame(id = c(1, 1, 2, 5), start = c(0, 1, 0, 0.5), rate = c(1, -0.5, 2, 1))
+  pn <- c("bsld", "kg", "kd", "lambda")
+  bd_u <- bd_of(nl_marker(sld ~ ode, params = list(kd = ~ arm), ode_file = f, param_names = pn,
+                          inputs = inp), sim)
+  bd_0 <- bd_of(nl_marker(sld ~ ode, params = list(kd = ~ arm), ode_file = f, param_names = pn), sim)
+  u <- bd_u$nl_data[[1]]$u
+  expect_identical(dim(u), c(20L, 2L, 3L))                 # 20 subjects, max 2 rows, 1 + 2 columns
+  expect_equal(u[1, , ], rbind(c(1, 0, 1), c(1, 1, -0.5)))
+  expect_equal(u[3, , ], matrix(0, 2, 3))                   # no rows: zero padding
+  p0 <- ode_base(20, Q = 4L, beta = c(log(60), log(0.4), log(1.5), 0.3, 0))
+  expect_equal(be$multi_model$evaluate_backend(bd_u, p0),
+               be$multi_model$evaluate_backend(bd_0, p0), tolerance = 1e-10)
+})

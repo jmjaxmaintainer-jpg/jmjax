@@ -266,9 +266,9 @@ print.jmjax_nl_marker <- function(x, ...) {
     u <- array(0, c(N, nr, length(cols) + 1L))
     for (i in seq_len(N)) {
       if (!length(idx[[i]])) next
-      r <- as.matrix(inp[idx[[i]], cols, drop = FALSE])
-      u[i, seq_len(nrow(r)), 1] <- 1
-      u[i, seq_len(nrow(r)), -1] <- r
+      ui <- as.matrix(inp[idx[[i]], cols, drop = FALSE])   # (not `r`: that is the number of parameters)
+      u[i, seq_len(nrow(ui)), 1] <- 1
+      u[i, seq_len(nrow(ui)), -1] <- ui
     }
   }
   sig_scale <- if (spec$error %in% c("additive", "combined")) stats::sd(y) else 0.5

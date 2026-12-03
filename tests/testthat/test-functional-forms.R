@@ -751,3 +751,18 @@ test_that("spline-PH-mcmc with q=2 + delta resolves the q=1 identifiability prob
   expect_lt(abs(fit$estimates[["alpha_value"]] - sim$truth$alpha_value), 3 * fit$se[["alpha_value"]])
   expect_lt(abs(fit$estimates[["alpha_delta"]] - sim$truth$alpha_extra), 3 * fit$se[["alpha_delta"]])
 })
+
+test_that("build_area_channel handles time-constant longitudinal covariates (y ~ time + age)", {
+  # Found by the cookbook (recipe 03): area/area_avg with a longitudinal
+  # covariate failed with "object 'age' not found", because the area
+  # channel evaluated the design without the subjects' covariate values.
+  T_surv <- c(1, 2, 3)
+  tq <- matrix(c(0.5, 1, 1.5, 1, 1.5, 2.5), 3)
+  gk <- c(0.4, 0.6)
+  bc <- data.frame(age = c(-1, 0, 2))
+  out <- build_area_channel(y ~ time + age, "time", T_surv, tq, gk, baseline_covariates = bc)
+  expect_identical(dim(out$X_area_surv), c(3L, 3L))
+  expect_equal(out$X_area_surv[, 3], bc$age * out$X_area_surv[, 1])   # constant age: age x area(1)
+  expect_equal(out$X_area_quad[, , 3], bc$age * out$X_area_quad[, , 1])
+  expect_error(build_area_channel(y ~ time + age, "time", T_surv, tq, gk), "age")
+})

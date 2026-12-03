@@ -151,6 +151,13 @@
   ff <- functional_forms
   functional_forms <- stats::setNames(rep(list(NULL), K), markers)
   if (inherits(ff, "formula")) {
+    # A formula is for linear markers; with none, it would be silently
+    # ignored (the nonlinear markers keep "value"), so refuse it.
+    if (!length(lin_m)) {
+      stop("functional_forms for a nonlinear marker is a character vector, e.g. ",
+           "\"log_value\" or c(\"value\", \"ttg\"); a formula applies to linear ",
+           "markers only.", call. = FALSE)
+    }
     functional_forms[lin_m] <- rep(list(ff), length(lin_m))
   } else if (is.list(ff)) {
     for (m in intersect(names(ff), markers)) functional_forms[m] <- list(ff[[m]])

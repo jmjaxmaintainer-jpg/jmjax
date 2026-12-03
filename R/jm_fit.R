@@ -1592,7 +1592,8 @@ jm_fit <- function(long_formula,
 
   if ("area" %in% assoc_types) {
     area_channel <- build_area_channel(.lf_terms, time_var, surv_arr$T_surv,
-                                        surv_arr$t_quad, surv_arr$gk_weights)
+                                        surv_arr$t_quad, surv_arr$gk_weights,
+                                        baseline_covariates = baseline_covariates_long)
     backend_args$X_area_surv <- area_channel$X_area_surv
     backend_args$X_area_quad <- area_channel$X_area_quad
     if (q > 1L) {
@@ -1613,7 +1614,8 @@ jm_fit <- function(long_formula,
     # Reuses build_area_channel()'s already-validated raw integral rather
     # than duplicating the nested-quadrature logic.
     raw_area <- build_area_channel(.lf_terms, time_var, surv_arr$T_surv,
-                                    surv_arr$t_quad, surv_arr$gk_weights)
+                                    surv_arr$t_quad, surv_arr$gk_weights,
+                                    baseline_covariates = baseline_covariates_long)
     X_area_avg_surv <- raw_area$X_area_surv / surv_arr$T_surv
 
     # Explicit per-column division loop, NOT a direct array/matrix divide -
