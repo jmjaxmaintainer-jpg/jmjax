@@ -141,3 +141,70 @@ test_that("out-of-scope requests stop with a clear message", {
                        data = list(long = data.frame(id = 1:3))), class = "jmjax")
   expect_error(predict(ok, newdata = data.frame(id = integer(0))), "no subjects selected")
 })
+
+# ---- new subjects (dynamic prediction, 0.6.0) ---------------------------------
+# For a CENSORED subject of the fit, p(b | y, T > T_i, theta) is exactly the
+# fit's full conditional of b_i given theta, so the same subject entered under
+# a new id, with t_from = T_i, must reproduce its in-sample predictions up to
+# Monte Carlo error - a check of the new-subject sampler against NUTS.
+test_that("new subjects: a censored fitted subject under a new id reproduces its predictions", {
+  skip_if_no_backend()
+  sim <- sim_pred(n = 150, seed = 31)
+  # This simulation censors only at its end (t = 5, also the last follow-up
+  # time, after which survival cannot be predicted), so censor three
+  # subjects still under follow-up at t = 2 there: a valid data set in
+  # which they are censored at 2.
+  ids <- utils::head(sim$data_surv$id[sim$data_surv$time > 2.5], 3)
+  expect_gt(length(ids), 0L)
+  sim$data_surv$time[sim$data_surv$id %in% ids] <- 2
+  sim$data_surv$event[sim$data_surv$id %in% ids] <- 0L
+  sim$data_long <- sim$data_long[!(sim$data_long$id %in% ids & sim$data_long$time > 2), ]
+  fit <- fit_pred(sim, ctl = list(num_samples = 500L))
+  Ti <- sim$data_surv$time[match(ids, sim$data_surv$id)]
+  nd_old <- sim$data_long[sim$data_long$id %in% ids, ]
+  nd_new <- nd_old
+  nd_new$w <- sim$data_surv$w[match(nd_old$id, sim$data_surv$id)]
+  nd_new$id <- nd_new$id + 10000L
+  tt <- c(0, 1, 2)
+  old <- predict(fit, newdata = nd_old, times = tt)
+  set.seed(1)
+  new <- predict(fit, newdata = nd_new, times = tt, t_from = Ti)
+  expect_identical(nrow(new), nrow(old))
+  sd_old <- (old$upper - old$lower) / 3.92
+  expect_lt(max(abs(new$estimate - old$estimate) / sd_old), 0.3)
+  expect_lt(max(abs(log((new$upper - new$lower) / (old$upper - old$lower)))), 0.25)
+  acc <- attr(new, "new_subjects")$mh_acceptance
+  expect_true(all(acc > 0.1 & acc < 0.9))
+
+  t_end <- max(sim$data_surv$time)
+  for (j in seq_along(ids)) {
+    uu <- pmin(Ti[j] + c(0.25, 0.5), t_end)
+    if (uu[1] <= Ti[j]) next
+    old_e <- predict(fit, newdata = nd_old[nd_old$id == ids[j], ], process = "event", times = uu)
+    set.seed(2 + j)
+    new_e <- predict(fit, newdata = nd_new[nd_new$id == ids[j] + 10000L, ], process = "event",
+                     t_from = Ti[j], times = uu)
+    expect_lt(max(abs(new_e$estimate - old_e$estimate)), 0.03)
+  }
+})
+
+test_that("new subjects: mixed with fitted ones, in order, history up to t_from only", {
+  skip_if_no_backend()
+  sim <- sim_pred(n = 120, seed = 32)
+  fit <- fit_pred(sim)
+  nd <- sim$data_long[sim$data_long$id %in% c(5, 6), ]
+  nd$w <- sim$data_surv$w[match(nd$id, sim$data_surv$id)]
+  nd$id[nd$id == 6] <- 999L                         # 999 is new, 5 is in the fit
+  set.seed(3)
+  p <- predict(fit, newdata = nd, times = c(0, 1), return_draws = TRUE)
+  expect_identical(unique(p$id), c(5L, 999L))
+  expect_named(attr(p, "draws"), c("5", "999"))
+  expect_identical(attr(p, "new_subjects")$id, 999L)
+  # observations after t_from are ignored: changing them changes nothing
+  nd2 <- nd; late <- nd2$id == 999L & nd2$time > 1; nd2$y[late] <- nd2$y[late] + 100
+  set.seed(3); a <- predict(fit, newdata = nd[nd$id == 999L, ], times = 2, t_from = 1)
+  set.seed(3); b <- predict(fit, newdata = nd2[nd2$id == 999L, ], times = 2, t_from = 1)
+  expect_equal(a$estimate, b$estimate)
+  expect_error(predict(fit, newdata = nd[nd$id == 999L, ], t_from = 1e3), "after the last follow-up")
+  expect_error(predict(fit, newdata = nd[nd$id == 999L, setdiff(names(nd), "w")]), "lacks the covariate")
+})

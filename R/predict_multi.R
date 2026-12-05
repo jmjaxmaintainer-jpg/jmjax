@@ -52,9 +52,9 @@
   if (!length(ids)) stop("no subjects selected.", call. = FALSE)
   pos <- match(as.character(ids), as.character(mi$subj_ids))
   if (anyNA(pos)) {
-    stop("predict() currently predicts for subjects in the fitted data only; not ",
-         "in the fit: ", paste(utils::head(ids[is.na(pos)], 5), collapse = ", "),
-         ". Dynamic prediction for new subjects is planned.", call. = FALSE)
+    stop("for a fit with several markers, predict() covers subjects in the fitted ",
+         "data only so far (new subjects are supported for one marker); not in the ",
+         "fit: ", paste(utils::head(ids[is.na(pos)], 5), collapse = ", "), ".", call. = FALSE)
   }
 
   # Per-marker design builders on the original scale, as in .jm_fit_multi().

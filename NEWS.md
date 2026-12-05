@@ -1,5 +1,17 @@
 # jmjax 0.6.0 (development)
 
+## New features
+
+* Dynamic prediction for new subjects (one marker): `predict(fit, newdata)`
+  with ids not in the fit treats their rows as each subject's history up to
+  `t_from` (default: the last observation). For every posterior draw, the
+  subject's random effects are drawn from their conditional distribution
+  given that history and survival to `t_from` (a short vectorized
+  Metropolis chain per draw, `n_mh` steps), then the marker trajectory or
+  conditional survival follows as for a fitted subject. Checked against
+  the fit itself: a censored subject entered under a new id reproduces its
+  in-sample predictions.
+
 ## Changes in behaviour
 
 * A user-supplied prior on the fixed effects (`control$beta_prior_mean`,

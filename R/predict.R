@@ -6,9 +6,9 @@
 # fit$posterior_samples, which jm_fit() has already put back on the
 # original scale (standardized covariates and scale_time undone), and the
 # design is rebuilt from the formulas and data as the user supplied them
-# (fit$model_info, fit$data). Dynamic prediction for NEW subjects - which
-# needs their random effects re-estimated from their own history - is
-# planned for a later release.
+# (fit$model_info, fit$data). NEW subjects (0.6.0, one marker): their random
+# effects are drawn from their own history per posterior draw - see
+# R/predict_new.R.
 
 # Internal: one sampling site as a [n_draws x k] matrix.
 .jmjax_site_matrix <- function(ps, site) {
@@ -63,18 +63,30 @@
 #' exactly the information \eqn{P(T > u \mid T > t_{cens})} should use, and
 #' is the default \code{t_from}.
 #'
-#' Phase 1 scope: MCMC methods, subjects present in the fit, and the
-#' default \code{value} association. Maximum-likelihood fits, the
-#' \code{delta}/\code{area}/\code{area_avg} associations and new subjects
-#' stop with an error saying so.
+#' \strong{New subjects (dynamic prediction).} Rows of \code{newdata} whose
+#' id is not in the fit are a new subject's history: the marker values and
+#' time-constant covariates (survival covariates too) observed up to
+#' \code{t_from} (default: the subject's last observation time). For each
+#' posterior draw of the population parameters, the subject's random
+#' effects are drawn from their conditional distribution given that
+#' history and survival to \code{t_from}, with a short Metropolis chain per
+#' draw (\code{n_mh} steps; JMbayes2 does the same), and the predictions
+#' follow as for a fitted subject. Observations after \code{t_from} are
+#' ignored. The draws use R's random-number generator (\code{set.seed()}
+#' for reproducible output); the chains' acceptance rates are in
+#' \code{attr(, "new_subjects")}. One longitudinal marker for now.
+#'
+#' Scope: MCMC methods and the default \code{value} association.
+#' Maximum-likelihood fits and the \code{delta}/\code{area}/\code{area_avg}
+#' associations stop with an error saying so.
 #'
 #' @param object A \code{"jmjax"} fit from \code{\link{jm_bayes}()} (or an
 #'   MCMC method of \code{jm_fit()}).
 #' @param newdata Optional long-format data frame whose \code{id_var}
-#'   values select the subjects to predict for. They must all be subjects
-#'   of the fit. Default: every subject. Required (and then also the source
-#'   of covariate values) when the fit was made with
-#'   \code{control$keep_data = FALSE}.
+#'   values select the subjects to predict for: subjects of the fit, or new
+#'   subjects with their history (see Details). Default: every subject of
+#'   the fit. Required (and then also the source of covariate values) when
+#'   the fit was made with \code{control$keep_data = FALSE}.
 #' @param process \code{"longitudinal"} for the marker trajectory,
 #'   \code{"event"} for conditional survival probabilities.
 #' @param times Prediction times, shared by all subjects. Default: 20 points
@@ -94,6 +106,8 @@
 #' @param markers For a fit with several markers and \code{process =
 #'   "longitudinal"}: which markers' trajectories to predict (names as in
 #'   \code{long_formula}). Default: all.
+#' @param n_mh For new subjects: Metropolis steps per posterior draw
+#'   (default 200; the first half adapts the proposal scale).
 #' @param ... Unused.
 #' @return A data frame with columns \code{id}, \code{time},
 #'   \code{estimate}, \code{lower}, \code{upper} (and \code{t_from} for
@@ -130,7 +144,7 @@
 predict.jmjax <- function(object, newdata = NULL,
                           process = c("longitudinal", "event"),
                           times = NULL, t_from = NULL, level = 0.95,
-                          return_draws = FALSE, markers = NULL, ...) {
+                          return_draws = FALSE, markers = NULL, n_mh = 200L, ...) {
   process <- match.arg(process)
   if (isTRUE(object$model_info$multi)) {
     return(.jmjax_predict_multi(object, newdata, process, times, t_from, level,
@@ -171,11 +185,27 @@ predict.jmjax <- function(object, newdata = NULL,
   }
   pos <- match(as.character(ids), as.character(mi$subj_ids))
   if (anyNA(pos)) {
-    stop("predict() currently predicts for subjects in the fitted data ",
-         "only; not in the fit: ",
-         paste(utils::head(ids[is.na(pos)], 5), collapse = ", "),
-         if (sum(is.na(pos)) > 5) ", ..." else "",
-         ". Dynamic prediction for new subjects is planned.", call. = FALSE)
+    # New subjects: drawn from their own history (R/predict_new.R); the
+    # fitted ones, if any, as below; results in the order of `ids`.
+    t0v <- if (is.null(t_from)) NULL else rep_len(t_from, length(ids))
+    is_new <- is.na(pos)
+    res_new <- .jmjax_predict_new(object, newdata, ids[is_new], process, times,
+                                  t0v[is_new], level, n_mh = n_mh)
+    res <- res_new
+    if (any(!is_new)) {
+      res_old <- predict.jmjax(object, newdata[!(as.character(newdata[[id_var]]) %in%
+                                                 as.character(ids[is_new])), , drop = FALSE],
+                               process = process, times = times, t_from = t0v[!is_new],
+                               level = level, return_draws = TRUE)
+      res <- rbind(res_old, res_new)
+      res <- res[order(match(as.character(res$id), as.character(ids))), , drop = FALSE]
+      rownames(res) <- NULL
+      dr <- c(attr(res_old, "draws"), attr(res_new, "draws"))
+      attr(res, "draws") <- dr[as.character(ids)]
+      attr(res, "new_subjects") <- attr(res_new, "new_subjects")
+    }
+    if (!isTRUE(return_draws)) attr(res, "draws") <- NULL
+    return(res)
   }
 
   # Covariates are built for ALL fitted subjects at once, exactly as
