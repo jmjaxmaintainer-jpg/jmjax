@@ -18,6 +18,10 @@
 # PLUS one cell at the regime where the divergences were seen: scans every
 # 12 weeks, truth 0.3, arms A, R, C, AF, RF, on the SAME datasets as the
 # main benchmark's sf_n200_w12 replicates 1..ST_W12_REPS (10; 0 skips it).
+# Follow-up arms (after the first run located the divergences in the upper
+# tail of the small SD): A90, A95, R90, R95 = A or R with target acceptance
+# 0.90 / 0.95 (NumPyro's default is 0.80), e.g.
+#   ST_ARMS=R90,R95,A95 ST_LEVELS=0.05,0.1 ST_W12_ARMS=R90,R95,A95 Rscript dev/bench_m2_stress.R
 # One run per fit, no doubling: 4 chains, ST_WARMUP (2000) warm-up and
 # ST_SAMPLES (4000) draws per chain; the bar (R-hat < 1.01, bulk and tail
 # ESS > 400 over the reported parameters that are sampled) is recorded, not
@@ -97,6 +101,22 @@ jx_fit <- function(s, arm, seed, lev, warmup = WARMUP, samples = SAMPLES, bd = F
               re_sd_by = list(var = "arm", effects = paste0("sld:", pr)),
               count_warmup_steps = TRUE, return_divergence_info = TRUE,
               return_backend_data = bd)
+  # The arms of the first run use the settings of that run explicitly
+  # (target acceptance 0.8, no chain rescue), so reruns reproduce them under
+  # the later defaults. Follow-up arms: A90 / A95 / R90 / R95 = A or R at
+  # target acceptance 0.90 / 0.95; N / AN = rotated / unrotated with the
+  # defaults of the installed version (N2, AN2: target 0.9; N3, AN3: 0.95;
+  # stuck chains restarted in both).
+  if (grepl("^A?N[0-9]*$", arm)) {          # N, N2, ...: rotated; AN, AN2, ...: unrotated
+    arm <- if (startsWith(arm, "N")) "R" else "A"
+  } else {
+    ctl$rescue_stuck_chains <- FALSE
+    ctl$target_accept_prob <- 0.8
+    if (grepl("^[AR](90|95)$", arm)) {
+      ctl$target_accept_prob <- as.numeric(substring(arm, 2)) / 100
+      arm <- substr(arm, 1, 1)
+    }
+  }
   if (arm %in% c("A", "AF", "CE")) ctl$rotate_absorbable <- FALSE
   if (arm == "C") ctl$center_absorbable <- TRUE
   if (arm == "CE") ctl$centered_re <- TRUE
@@ -137,6 +157,7 @@ from_jx <- function(f) {
        chain = as.integer(di$chain), U = di$U,
        step_size = unlist(cv$by_chain$step_size), k = cv$orthogonalize$rotation$k %||% NA,
        center = isTRUE(cv$orthogonalize$rotation$center_absorbable),
+       n_rescued = length(cv$rescued_chains),
        dispersed = isTRUE(cv$init$dispersed))
 }
 COLL <- NULL
@@ -206,7 +227,7 @@ record <- function(o, lev, r, arm, s, wk) {
   saveRDS(list(M = M[keep, , drop = FALSE], diverging = o$diverging[keep], chain = o$chain[keep],
                num_steps = o$num_steps[keep],
                U = if (is.null(o$U)) NULL else o$U[keep, , , drop = FALSE],
-               weeks = wk, level = lev, rep = r, arm = arm),
+               weeks = wk, level = lev, rep = r, arm = arm, n_rescued = o$n_rescued),
           file.path(OUTDIR, "draws", sprintf("w%02d_lev%.2f_rep%02d_%s.rds", wk, lev, r, arm)),
           compress = "xz")
   cat(sprintf("   w%d lev %.2f rep %2d %-3s %s | %6.1fs | grad %8.0f | div %5d (%.2f%%) warm-div %4s | eps %.3g | depth %.1f | ESS/grad x1e3 beta %.2f alpha %.2f D %s | R-hat %.4f\n",
@@ -214,6 +235,7 @@ record <- function(o, lev, r, arm, s, wk) {
               format(fr$n_div_warmup), fr$step_size_mean, fr$depth_mean, 1e3 * fr$ess_grad_beta,
               1e3 * fr$ess_grad_alpha, if (is.na(fr$ess_grad_D)) "-" else sprintf("%.2f", 1e3 * fr$ess_grad_D),
               fr$max_rhat))
+  if (isTRUE((o$n_rescued %||% 0) > 0)) cat(sprintf("      (%d stuck chain(s) restarted after warm-up)\n", o$n_rescued))
 }
 
 cells <- c(lapply(seq_along(LEVELS), function(li) list(lev = LEVELS[li], wk = 6L, reps = REPS,
@@ -240,7 +262,8 @@ for (cell in cells) {
         } else {
           f <- jx_fit(s, a, r, lev, bd = (a == "A"))
           if (a == "A") bd <- f$backend_data
-          if (a %in% c("R", "C", "RF") && !isTRUE(f$convergence$orthogonalize$rotation$applied))
+          if ((a %in% c("R", "C", "RF", "R90", "R95") || grepl("^N[0-9]*$", a)) &&
+              !isTRUE(f$convergence$orthogonalize$rotation$applied))
             stop("rotation not applied")
           if (a == "C" && !isTRUE(f$convergence$orthogonalize$rotation$center_absorbable))
             stop("center_absorbable not applied")

@@ -273,7 +273,9 @@ test_that("Claret ODE with overall survival: recovery", {
                   survival::Surv(time, event) ~ arm, sim$data_long, sim$data_surv,
                   id_var = "id", time_var = "time", baseline = "weibull",
                   functional_forms = "log_value",
-                  control = list(num_warmup = 500, num_samples = 500, num_chains = 2,
+                  # 1000 draws per chain: at 500, sigma_b0 reached R-hat 1.06 with
+                  # healthy chains once nonlinear fits targeted acceptance 0.9
+                  control = list(num_warmup = 500, num_samples = 1000, num_chains = 2,
                                  progress_bar = FALSE, seed = 12, re_structure = "diagonal"))
   tr <- sim$truth; est <- fit$estimates; se <- fit$se
   within <- function(nm, truth) expect_lt(abs(est[[nm]] - truth), 3 * se[[nm]],
@@ -281,7 +283,13 @@ test_that("Claret ODE with overall survival: recovery", {
   bn <- c("beta_sld_bsld_0", "beta_sld_kg_0", "beta_sld_kd_0", "beta_sld_kd_1", "beta_sld_lambda_0")
   for (j in seq_along(bn)) within(bn[j], tr$beta[j])
   within("alpha_sld_log_value", tr$alpha); within("sigma_e_sld", tr$sigma)
-  expect_lt(max(unlist(fit$diagnostics$rhat), na.rm = TRUE), 1.05)
+  rh <- unlist(fit$diagnostics$rhat)
+  cv <- fit$convergence
+  expect_lt(max(rh, na.rm = TRUE), 1.05, label = sprintf(
+    "max R-hat (%s = %.3f; step sizes %s; divergences %s; rescued chains: %d)",
+    names(which.max(rh)), max(rh, na.rm = TRUE),
+    paste(signif(unlist(cv$by_chain$step_size), 3), collapse = ", "),
+    paste(unlist(cv$by_chain$n_divergences), collapse = ", "), length(cv$rescued_chains)))
 })
 
 # ---- random-effect SDs by group (jmpost's per-arm omegas) ---------------------
@@ -410,4 +418,35 @@ test_that("ODE inputs: per-subject rows reach u, and a model that ignores them i
   p0 <- ode_base(20, Q = 4L, beta = c(log(60), log(0.4), log(1.5), 0.3, 0))
   expect_equal(be$multi_model$evaluate_backend(bd_u, p0),
                be$multi_model$evaluate_backend(bd_0, p0), tolerance = 1e-10)
+})
+
+test_that("a chain whose step size collapsed in warm-up is restarted from a healthy one", {
+  skip_if_no_backend()
+  jmjax:::.get_backend()
+  res <- reticulate::py_run_string('
+import jax, numpy as np, numpyro, numpyro.distributions as dist
+from numpyro.infer import MCMC, NUTS
+from jmjax_backend.multi_model import _rescue_stuck_chains
+def _m():
+    numpyro.sample("x", dist.Normal(0.0, 1.0).expand([3]))
+_mc = MCMC(NUTS(_m), num_warmup=50, num_samples=20, num_chains=2, progress_bar=False)
+_mc.warmup(jax.random.PRNGKey(0))
+_st = _mc.post_warmup_state
+_st = _st._replace(adapt_state=_st.adapt_state._replace(
+    step_size=_st.adapt_state.step_size.at[1].set(1e-300)))
+_mc.post_warmup_state = _st
+rescue_out = _rescue_stuck_chains(_mc, 2)
+_new = _mc.post_warmup_state
+rescue_ok = bool(rescue_out is not None and rescue_out[0]["chain"] == 2
+    and float(_new.adapt_state.step_size[1]) == float(_new.adapt_state.step_size[0])
+    and np.allclose(np.asarray(_new.z["x"][1]), np.asarray(_new.z["x"][0]))
+    and not np.array_equal(np.asarray(_new.rng_key[1]), np.asarray(_new.rng_key[0])))
+_mc.run(_new.rng_key)
+_x = np.asarray(_mc.get_samples(group_by_chain=True)["x"])
+rescue_runs = bool(np.all(np.isfinite(_x)) and not np.allclose(_x[0], _x[1]))
+healthy_out = _rescue_stuck_chains(_mc, 2)
+', convert = TRUE)
+  expect_true(res$rescue_ok)
+  expect_true(res$rescue_runs)            # the restarted chain samples, on its own stream
+  expect_null(res$healthy_out)            # nothing to rescue when both chains are healthy
 })

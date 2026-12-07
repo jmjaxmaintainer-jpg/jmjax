@@ -133,6 +133,15 @@
 #'   \code{control$init_max_sd}, default 1, caps every direction's SD on the
 #'   unconstrained scale), so that R-hat compares chains started apart;
 #'   \code{fit$convergence$init} reports the search and the dispersion used.
+#'   With nonlinear markers NUTS targets an acceptance rate of 0.95
+#'   (\code{control$target_accept_prob}; NumPyro's default is 0.8): with
+#'   well-determined subject effects and a small random-effect SD the
+#'   posterior has a steep edge in the SD's upper tail, where the larger
+#'   steps diverge. A chain whose adapted step size ends below a tenth of
+#'   the other chains' (it did not adapt to the posterior's bulk) is
+#'   restarted from a healthy chain's adapted state before sampling
+#'   (\code{control$rescue_stuck_chains}, default \code{TRUE}), and
+#'   \code{fit$convergence$rescued_chains} records it.
 #' @examples
 #' nl_marker(sld ~ sf, params = list(ks = ~ arm, kg = ~ arm))
 #' @export

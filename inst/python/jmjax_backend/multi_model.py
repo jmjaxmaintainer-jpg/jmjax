@@ -493,6 +493,52 @@ def _laplace_starts(info, xb, unravel, n, dispersion, max_sd, rng, chunk=32, eps
                  "dispersion_used": [float(v) for v in scales]}
 
 
+def _rescue_stuck_chains(mcmc, nc, ratio=0.1):
+    """After warm-up: chains on the same posterior adapt similar step sizes
+    (within a factor of about 2 in the M2 stress test). A chain whose step
+    size ended below `ratio` times the median of the others' did not adapt
+    to the posterior's bulk - in the stress test such chains (step sizes
+    0.0001-0.03 of the others', or collapsed to 1e-308) never left the
+    region where warm-up ended: R-hat about 1.6, and every draw divergent
+    or at the maximum tree depth. It restarts
+    from the post-warm-up state of the healthy chain with the median step
+    size - position, adapted step size and mass matrix - keeping its own
+    random-number stream, so its draws are a valid chain from that point on
+    (as NUTS chains started at any point of the posterior are). Returns the
+    rescued chains, or None. Requires the two-call warm-up (count_warmup)."""
+    st = mcmc.post_warmup_state
+    ss = np.asarray(st.adapt_state.step_size, dtype=float).reshape(-1)
+    if ss.size != nc or nc < 2:
+        return None
+    stuck = [c for c in range(nc)
+             if not np.isfinite(ss[c]) or ss[c] < ratio * np.median(np.delete(ss, c))]
+    healthy = [c for c in range(nc) if c not in stuck]
+    if not stuck or not healthy:
+        return None
+    src = healthy[int(np.argsort(ss[healthy])[len(healthy) // 2])]
+
+    def copy_rows(x):
+        a = jnp.asarray(x)
+        if a.ndim == 0 or a.shape[0] != nc:
+            return x
+        for c in stuck:
+            a = a.at[c].set(a[src])
+        return a
+    new = jax.tree_util.tree_map(copy_rows, st)
+    # each chain keeps its own random-number stream
+    new = new._replace(rng_key=st.rng_key,
+                       adapt_state=new.adapt_state._replace(rng_key=st.adapt_state.rng_key))
+    mcmc.post_warmup_state = new
+    pe = np.asarray(st.potential_energy, dtype=float).reshape(-1)
+    return [{"chain": int(c + 1), "step_size": float(ss[c]), "restarted_from": int(src + 1),
+             "source_step_size": float(ss[src]),
+             # where it was: compare with the source chain's potential energy
+             # (a much higher value = stuck off the bulk; a similar one would
+             # deserve a look for a second mode)
+             "potential_energy": float(pe[c]), "source_potential_energy": float(pe[src])}
+            for c in stuck]
+
+
 def _divergence_info(mcmc, raw, Q_diag, grp, G, gcols, want_U=True):
     """Per draw (chain-major, as the draws): the divergence flag, the chain,
     and the standardized random effects projected on the absorbable basis,
@@ -809,6 +855,16 @@ def fit_nuts_multi(y, X, Z, subj, marker, XS, ZS, XQ, ZQ, T_surv, event,
         nuts_kwargs["dense_mass"] = dense_blocks
     if control.get("target_accept_prob") is not None:
         nuts_kwargs["target_accept_prob"] = float(control["target_accept_prob"])
+    elif nl_specs:
+        # Nonlinear markers (0.6.0 default): with well-determined subject
+        # effects and a small, poorly identified random-effect SD, the
+        # posterior has a steep edge in the upper tail of the SD, where the
+        # step size NumPyro's default target (0.8) adapts to diverges. In the
+        # M2 stress test, 0.9 left 4 of 30 rotated fits above 0.5% divergent
+        # draws (up to 1.7%); 0.95 with stuck chains restarted left none
+        # (30 of 30 fits met the bar; largest 0.26%), for 0-30% fewer
+        # effective draws per gradient on beta than at 0.8 (15-40% on the SDs).
+        nuts_kwargs["target_accept_prob"] = 0.95
     if control.get("max_tree_depth") is not None:
         nuts_kwargs["max_tree_depth"] = int(control["max_tree_depth"])
 
@@ -845,18 +901,27 @@ def fit_nuts_multi(y, X, Z, subj, marker, XS, ZS, XQ, ZQ, T_surv, event,
                 num_chains=int(control.get("num_chains", 1)),
                 progress_bar=bool(control.get("progress_bar", False)))
     want_trace = bool(control.get("return_warmup_trace", False))
-    count_warm = bool(control.get("count_warmup_steps", False)) or want_trace
+    rescue = control.get("rescue_stuck_chains", True) is not False and nc > 1
+    collect = bool(control.get("count_warmup_steps", False)) or want_trace
+    count_warm = collect or rescue
     warm = None
+    rescued = None
     start = time.perf_counter()
     if count_warm:
         # Warm-up and sampling as two calls (the same algorithm), so the
         # leapfrog steps of the warm-up are counted too: gradients per fit.
         wf = ("num_steps", "diverging") + (("potential_energy", "adapt_state.step_size")
                                             if want_trace else ())
-        mcmc.warmup(jax.random.PRNGKey(seed), extra_fields=wf,
-                    collect_warmup=True, init_params=init_params, **model_kwargs)
-        xw = mcmc.get_extra_fields(group_by_chain=True)
-        warm = {k_: np.asarray(v_) for k_, v_ in xw.items()}
+        # (warm-up draws are kept only when asked for: they include the
+        # per-subject random effects, which can be large)
+        mcmc.warmup(jax.random.PRNGKey(seed), extra_fields=wf if collect else (),
+                    collect_warmup=collect, init_params=init_params, **model_kwargs)
+        if collect:
+            xw = mcmc.get_extra_fields(group_by_chain=True)
+            warm = {k_: np.asarray(v_) for k_, v_ in xw.items()}
+        if rescue:
+            rescued = _rescue_stuck_chains(mcmc, nc,
+                                           float(control.get("stuck_step_ratio", 0.1)))
         mcmc.run(mcmc.post_warmup_state.rng_key, extra_fields=("num_steps", "diverging"),
                  **model_kwargs)
     else:
@@ -1006,6 +1071,7 @@ def fit_nuts_multi(y, X, Z, subj, marker, XS, ZS, XQ, ZQ, T_surv, event,
                          "num_steps": warm["num_steps"], "diverging": warm["diverging"]},
                         "divergence_info": div_info,
                         "adapt_state": adapt,
+                        "rescued_chains": rescued,
                         "ode_failures_at_draws": {sp["name"]: int(np.asarray(raw["ode_fail_%d" % j]).sum())
                                                   for j, sp in enumerate(nl_specs)
                                                   if "ode_fail_%d" % j in raw} or None,

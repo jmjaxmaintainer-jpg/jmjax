@@ -14,6 +14,21 @@
 
 ## Changes in behaviour
 
+* Fits with nonlinear markers target an acceptance rate of 0.95 (was
+  NumPyro's 0.8), and with several markers or nonlinear ones a chain whose
+  adapted step size ends below a tenth of the others' is restarted from a
+  healthy chain's adapted state (`control$rescue_stuck_chains`; reported in
+  `fit$convergence$rescued_chains`). Both follow the M2 stress test: the
+  rotated fits' divergences, in the upper tail of a small random-effect SD,
+  fell from a median of 0.2-1.4% of draws (8 of 10 fits above 0.5% at the
+  smallest SDs) to 0-0.04%, and chains stuck after warm-up (up to 5 in 10
+  fits in some cells, rotated or not) are restarted. With both, all 30
+  rotated fits of the confirmation run met the convergence bar, none above
+  0.5% divergent draws (largest 0.26%). The rotation keeps a 2-5x gain in
+  effective draws per gradient on the fixed effects over the unrotated
+  sampler at the same settings; against the old target, the cost is up to
+  30% on the fixed effects and 15-40% on the random-effect SDs.
+
 * A user-supplied prior on the fixed effects (`control$beta_prior_mean`,
   `beta_prior_sd`) is now read on the original scale of the coefficients.
   Before, it applied to the internal ones, so with the default time
