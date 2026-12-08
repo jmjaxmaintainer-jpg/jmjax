@@ -493,7 +493,7 @@ def _laplace_starts(info, xb, unravel, n, dispersion, max_sd, rng, chunk=32, eps
                  "dispersion_used": [float(v) for v in scales]}
 
 
-def _rescue_stuck_chains(mcmc, nc, ratio=0.1):
+def _rescue_stuck_chains(mcmc, nc, ratio=0.1, exclude=()):
     """After warm-up: chains on the same posterior adapt similar step sizes
     (within a factor of about 2 in the M2 stress test). A chain whose step
     size ended below `ratio` times the median of the others' did not adapt
@@ -505,7 +505,9 @@ def _rescue_stuck_chains(mcmc, nc, ratio=0.1):
     size - position, adapted step size and mass matrix - keeping its own
     random-number stream, so its draws are a valid chain from that point on
     (as NUTS chains started at any point of the posterior are). Returns the
-    rescued chains, or None. Requires the two-call warm-up (count_warmup)."""
+    rescued chains, or None. Requires the two-call warm-up (count_warmup).
+    Chains in `exclude` (0-based) are left as they are, though still not
+    used as a source (see _sample_with_rescue)."""
     st = mcmc.post_warmup_state
     ss = np.asarray(st.adapt_state.step_size, dtype=float).reshape(-1)
     if ss.size != nc or nc < 2:
@@ -513,6 +515,7 @@ def _rescue_stuck_chains(mcmc, nc, ratio=0.1):
     stuck = [c for c in range(nc)
              if not np.isfinite(ss[c]) or ss[c] < ratio * np.median(np.delete(ss, c))]
     healthy = [c for c in range(nc) if c not in stuck]
+    stuck = [c for c in stuck if c not in set(exclude)]
     if not stuck or not healthy:
         return None
     src = healthy[int(np.argsort(ss[healthy])[len(healthy) // 2])]
@@ -537,6 +540,92 @@ def _rescue_stuck_chains(mcmc, nc, ratio=0.1):
              # deserve a look for a second mode)
              "potential_energy": float(pe[c]), "source_potential_energy": float(pe[src])}
             for c in stuck]
+
+
+def _locate_stuck(mcmc, rescued, orig_state, model, model_kwargs, nc):
+    """Where each stuck chain was at the end of warm-up, against the draws
+    of the chains that were not stuck (after sampling):
+    - density_rank: the share of their draws with a higher posterior
+      density (lower potential energy) than the stuck point; 1 = it was
+      less dense than every one of them;
+    - max_abs_z / max_abs_z_site: the largest |stuck value - mean| / SD over
+      the population-level parameters (sites smaller than the number of
+      subjects), on the constrained scale.
+    Adds the fields to `rescued` in place."""
+    from numpyro.infer.util import constrain_fn
+    stuck = [r["chain"] - 1 for r in rescued]
+    healthy = [c for c in range(nc) if c not in stuck]
+    xf = mcmc.get_extra_fields(group_by_chain=True)
+    pe_h = np.asarray(xf["potential_energy"], dtype=float)[healthy].reshape(-1)
+    pe_h = pe_h[np.isfinite(pe_h)]
+    smp = mcmc.get_samples(group_by_chain=True)
+    n_sub = int(model_kwargs.get("N_sub") or 0)
+    for r in rescued:
+        c = r["chain"] - 1
+        pe = float(r["potential_energy"])
+        r["healthy_potential_energy"] = ([float(np.min(pe_h)), float(np.median(pe_h)),
+                                          float(np.max(pe_h))] if pe_h.size else None)
+        r["density_rank"] = (float(np.mean(pe_h < pe)) if (pe_h.size and np.isfinite(pe))
+                             else 1.0)
+        r["max_abs_z"], r["max_abs_z_site"] = None, None
+        try:
+            zc = jax.tree_util.tree_map(lambda a: a[c], orig_state.z)
+            con = constrain_fn(model, (), model_kwargs, zc)
+            worst, site = 0.0, None
+            for nm, v in con.items():
+                v = np.asarray(v, dtype=float)
+                if nm not in smp or (n_sub and v.size >= n_sub):
+                    continue                                   # per-subject sites
+                d = np.asarray(smp[nm], dtype=float)[healthy].reshape((-1,) + v.shape)
+                sd = d.std(axis=0)
+                ok = np.isfinite(v) & (sd > 0)
+                if not ok.any():
+                    continue
+                zz = np.abs(v - d.mean(axis=0))[ok] / sd[ok]
+                if zz.max() > worst:
+                    worst, site = float(zz.max()), nm
+            r["max_abs_z"], r["max_abs_z_site"] = worst, site
+        except Exception as e:                                  # location unknown: say so
+            r["location_error"] = str(e)
+    return rescued
+
+
+def _sample_with_rescue(mcmc, nc, model, model_kwargs, ratio=0.1, far_z=5.0,
+                        extra_fields=("num_steps", "diverging")):
+    """Sampling after mcmc.warmup(), with chains stuck in warm-up restarted
+    (_rescue_stuck_chains) - unless the stuck point could be a separate
+    mode. After sampling, each stuck chain's end-of-warm-up point is placed
+    against the other chains' draws (_locate_stuck). It is suspect when it
+    is far from them (max |z| > far_z on a population-level parameter) and
+    yet at least as dense as their least dense draw (density_rank < 1): a
+    restart would erase the evidence of a second region that R-hat should
+    show. Then sampling is run again with the suspect chains left where
+    they were (their own adaptation), so R-hat flags the fit. In the M2
+    stress test the 12 stalled chains (60 fits) sat 100-280 SDs away on the
+    random-effect SDs, so distance alone would block every restart; their
+    potential energies (1e33 to 1e201, against about 1e4 for the other
+    chains' draws) put all 12 off the bulk, and all were restarted. Returns the
+    rescued list (with "restarted" and "suspect_mode") or None."""
+    orig = mcmc.post_warmup_state
+    rescued = _rescue_stuck_chains(mcmc, nc, ratio)
+    ef = tuple(extra_fields) + (("potential_energy",) if rescued else ())
+    mcmc.run(mcmc.post_warmup_state.rng_key, extra_fields=ef, **model_kwargs)
+    if not rescued:
+        return None
+    _locate_stuck(mcmc, rescued, orig, model, model_kwargs, nc)
+    for r in rescued:
+        r["suspect_mode"] = bool(r["max_abs_z"] is not None and r["max_abs_z"] > far_z
+                                 and r["density_rank"] < 1.0)
+    suspects = [r["chain"] - 1 for r in rescued if r["suspect_mode"]]
+    kept = {r["chain"] for r in rescued}
+    if suspects:
+        mcmc.post_warmup_state = orig
+        again = _rescue_stuck_chains(mcmc, nc, ratio, exclude=suspects) or []
+        mcmc.run(mcmc.post_warmup_state.rng_key, extra_fields=ef, **model_kwargs)
+        kept = {r["chain"] for r in again}
+    for r in rescued:
+        r["restarted"] = r["chain"] in kept
+    return rescued
 
 
 def _divergence_info(mcmc, raw, Q_diag, grp, G, gcols, want_U=True):
@@ -920,10 +1009,12 @@ def fit_nuts_multi(y, X, Z, subj, marker, XS, ZS, XQ, ZQ, T_surv, event,
             xw = mcmc.get_extra_fields(group_by_chain=True)
             warm = {k_: np.asarray(v_) for k_, v_ in xw.items()}
         if rescue:
-            rescued = _rescue_stuck_chains(mcmc, nc,
-                                           float(control.get("stuck_step_ratio", 0.1)))
-        mcmc.run(mcmc.post_warmup_state.rng_key, extra_fields=("num_steps", "diverging"),
-                 **model_kwargs)
+            rescued = _sample_with_rescue(mcmc, nc, model, model_kwargs,
+                                          ratio=float(control.get("stuck_step_ratio", 0.1)),
+                                          far_z=float(control.get("rescue_far_z", 5.0)))
+        else:
+            mcmc.run(mcmc.post_warmup_state.rng_key, extra_fields=("num_steps", "diverging"),
+                     **model_kwargs)
     else:
         mcmc.run(jax.random.PRNGKey(seed), extra_fields=("num_steps", "diverging"),
                  init_params=init_params, **model_kwargs)

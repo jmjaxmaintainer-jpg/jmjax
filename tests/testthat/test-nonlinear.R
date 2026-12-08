@@ -450,3 +450,60 @@ healthy_out = _rescue_stuck_chains(_mc, 2)
   expect_true(res$rescue_runs)            # the restarted chain samples, on its own stream
   expect_null(res$healthy_out)            # nothing to rescue when both chains are healthy
 })
+
+test_that("a stalled chain is restarted when off the bulk, but kept when it may be a second mode", {
+  skip_if_no_backend()
+  jmjax:::.get_backend()
+  res <- reticulate::py_run_string('
+import jax, jax.numpy as jnp, numpy as np, numpyro, numpyro.distributions as dist
+from numpyro.infer import MCMC, NUTS
+from numpyro.infer.util import potential_energy as _pe
+from jmjax_backend.multi_model import _sample_with_rescue
+def _stall(mc, model, x):
+    # chain 2 moved to x with a collapsed step size; its potential energy and
+    # gradient recomputed there, as in a real end-of-warm-up state
+    st = mc.post_warmup_state
+    v, g = jax.value_and_grad(lambda zz: _pe(model, (), {}, zz))({"x": jnp.asarray(x)})
+    mc.post_warmup_state = st._replace(
+        z={"x": st.z["x"].at[1].set(x)},
+        z_grad={"x": st.z_grad["x"].at[1].set(g["x"])},
+        potential_energy=st.potential_energy.at[1].set(v),
+        adapt_state=st.adapt_state._replace(step_size=st.adapt_state.step_size.at[1].set(1e-300)))
+# (a) unimodal: stalled 10 SDs out, far less dense than any draw -> restarted
+def _m1():
+    numpyro.sample("x", dist.Normal(0.0, 1.0).expand([3]))
+_a = MCMC(NUTS(_m1), num_warmup=100, num_samples=200, num_chains=2, progress_bar=False)
+_a.warmup(jax.random.PRNGKey(1))
+_stall(_a, _m1, jnp.full(3, 10.0))
+ra = _sample_with_rescue(_a, 2, _m1, {})[0]
+_xa = np.asarray(_a.get_samples(group_by_chain=True)["x"])
+a_ok = bool(ra["restarted"] and not ra["suspect_mode"] and ra["density_rank"] == 1.0
+            and ra["max_abs_z"] > 5 and np.abs(_xa[1]).max() < 6)
+# (b) two modes at -6 and +6: both chains adapted at -6, chain 2 stalled at +6,
+#     far but as dense as the bulk -> not restarted, its draws stay at +6
+def _m2():
+    x = numpyro.sample("x", dist.Normal(0.0, 10.0))
+    numpyro.factor("mix", jnp.logaddexp(dist.Normal(-6.0, 0.5).log_prob(x),
+                                        dist.Normal(6.0, 0.5).log_prob(x)))
+_b = MCMC(NUTS(_m2), num_warmup=100, num_samples=50, num_chains=2, progress_bar=False)
+_b.warmup(jax.random.PRNGKey(2), init_params={"x": jnp.array([-6.0, -6.0])})
+_stall(_b, _m2, 6.0)
+rb = _sample_with_rescue(_b, 2, _m2, {})[0]
+_xb = np.asarray(_b.get_samples(group_by_chain=True)["x"])
+a_info = {k: ra.get(k) for k in ("density_rank", "max_abs_z", "restarted", "suspect_mode")}
+b_info = {k: rb.get(k) for k in ("density_rank", "max_abs_z", "restarted", "suspect_mode")}
+b_info["x2_range"] = [float(_xb[1].min()), float(_xb[1].max())]
+b_info["x1_max"] = float(_xb[0].max())
+b_ok = bool(rb["suspect_mode"] and not rb["restarted"] and rb["density_rank"] < 0.5
+            and np.allclose(_xb[1], 6.0) and _xb[0].max() < 0)
+', convert = TRUE)
+  expect_true(res$a_ok, label = paste(names(res$a_info), unlist(res$a_info), collapse = " "))
+  expect_true(res$b_ok, label = paste(names(res$b_info), unlist(res$b_info), collapse = " "))
+  w <- character()
+  withCallingHandlers(
+    jmjax:::.jmjax_rescue_warning(list(res$ra, res$rb)),
+    warning = function(cnd) { w <<- c(w, conditionMessage(cnd)); invokeRestart("muffleWarning") })
+  expect_length(w, 2L)
+  expect_match(w[1], "was restarted from chain 1")
+  expect_match(w[2], "possibly a separate mode, so it was NOT restarted")
+})

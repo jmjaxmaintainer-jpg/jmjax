@@ -149,6 +149,21 @@ reports each subject's posterior parameter correlations in
   \code{control$init_max_sd}, default 1, caps every direction's SD on the
   unconstrained scale), so that R-hat compares chains started apart;
   \code{fit$convergence$init} reports the search and the dispersion used.
+  With nonlinear markers NUTS targets an acceptance rate of 0.95
+  (\code{control$target_accept_prob}; NumPyro's default is 0.8): with
+  well-determined subject effects and a small random-effect SD the
+  posterior has a steep edge in the SD's upper tail, where the larger
+  steps diverge. A chain whose adapted step size ends below a tenth of
+  the other chains' (it did not adapt to the posterior's bulk) is
+  restarted from a healthy chain's adapted state before sampling
+  (\code{control$rescue_stuck_chains}, default \code{TRUE}), with a
+  warning; \code{fit$convergence$rescued_chains} records where it
+  stalled. After sampling, that point is placed against the other
+  chains' draws. If it is far from them (more than
+  \code{control$rescue_far_z}, default 5, SDs on a population-level
+  parameter) and yet at least as dense as their least dense draw, it may
+  be a separate mode: sampling is repeated with that chain left where it
+  was, so R-hat shows it, and the warning says so.
 }
 
 \examples{

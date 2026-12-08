@@ -58,6 +58,7 @@ WARMUP  <- .envi("ST_WARMUP", 2000L); SAMPLES <- .envi("ST_SAMPLES", 4000L); CHA
 OUTDIR  <- Sys.getenv("ST_OUTDIR", path.expand("~/Documents/R/jmjax_results/m2_stress"))
 dir.create(file.path(OUTDIR, "draws"), showWarnings = FALSE, recursive = TRUE)
 CSV <- file.path(OUTDIR, "stress.csv"); FITS <- file.path(OUTDIR, "stress_fits.csv")
+RESC <- file.path(OUTDIR, "stress_rescues.csv")
 RHAT_MAX <- 1.01; ESS_MIN <- 400
 
 TRUTH <- list(mu_b = log(60), mu_s = log(c(0.6, 0.4)), mu_g = log(c(0.25, 0.35)),
@@ -106,7 +107,8 @@ jx_fit <- function(s, arm, seed, lev, warmup = WARMUP, samples = SAMPLES, bd = F
   # the later defaults. Follow-up arms: A90 / A95 / R90 / R95 = A or R at
   # target acceptance 0.90 / 0.95; N / AN = rotated / unrotated with the
   # defaults of the installed version (N2, AN2: target 0.9; N3, AN3: 0.95;
-  # stuck chains restarted in both).
+  # stuck chains restarted in both; N4, AN4: 0.95, and a stalled chain that
+  # may be a second mode is not restarted - see stress_rescues.csv).
   if (grepl("^A?N[0-9]*$", arm)) {          # N, N2, ...: rotated; AN, AN2, ...: unrotated
     arm <- if (startsWith(arm, "N")) "R" else "A"
   } else {
@@ -157,7 +159,7 @@ from_jx <- function(f) {
        chain = as.integer(di$chain), U = di$U,
        step_size = unlist(cv$by_chain$step_size), k = cv$orthogonalize$rotation$k %||% NA,
        center = isTRUE(cv$orthogonalize$rotation$center_absorbable),
-       n_rescued = length(cv$rescued_chains),
+       n_rescued = length(cv$rescued_chains), rescued = cv$rescued_chains,
        dispersed = isTRUE(cv$init$dispersed))
 }
 COLL <- NULL
@@ -236,6 +238,22 @@ record <- function(o, lev, r, arm, s, wk) {
               1e3 * fr$ess_grad_alpha, if (is.na(fr$ess_grad_D)) "-" else sprintf("%.2f", 1e3 * fr$ess_grad_D),
               fr$max_rhat))
   if (isTRUE((o$n_rescued %||% 0) > 0)) cat(sprintf("      (%d stuck chain(s) restarted after warm-up)\n", o$n_rescued))
+  for (rc in o$rescued) {
+    hp <- unlist(rc$healthy_potential_energy) %||% rep(NA_real_, 3)
+    rr <- data.frame(weeks = wk, level = lev, rep = r, arm = arm, chain = rc$chain,
+                     step_ratio = rc$step_size / rc$source_step_size,
+                     potential_energy = rc$potential_energy,
+                     healthy_pe_min = hp[1], healthy_pe_median = hp[2], healthy_pe_max = hp[3],
+                     density_rank = rc$density_rank %||% NA, max_abs_z = rc$max_abs_z %||% NA,
+                     max_abs_z_site = rc$max_abs_z_site %||% NA,
+                     suspect_mode = isTRUE(rc$suspect_mode), restarted = isTRUE(rc$restarted),
+                     location_error = rc$location_error %||% NA)
+    utils::write.table(rr, RESC, sep = ",", row.names = FALSE, col.names = !file.exists(RESC),
+                       append = file.exists(RESC))
+    cat(sprintf("      chain %d: step ratio %.2g, %.1f SDs out on %s, density rank %.3f -> %s\n",
+                rc$chain, rr$step_ratio, rr$max_abs_z, rr$max_abs_z_site, rr$density_rank,
+                if (isTRUE(rc$restarted)) "restarted" else "KEPT (possible second mode)"))
+  }
 }
 
 cells <- c(lapply(seq_along(LEVELS), function(li) list(lev = LEVELS[li], wk = 6L, reps = REPS,

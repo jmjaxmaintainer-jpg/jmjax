@@ -17,8 +17,12 @@
 * Fits with nonlinear markers target an acceptance rate of 0.95 (was
   NumPyro's 0.8), and with several markers or nonlinear ones a chain whose
   adapted step size ends below a tenth of the others' is restarted from a
-  healthy chain's adapted state (`control$rescue_stuck_chains`; reported in
-  `fit$convergence$rescued_chains`). Both follow the M2 stress test: the
+  healthy chain's adapted state (`control$rescue_stuck_chains`), with a
+  warning; `fit$convergence$rescued_chains` reports where it stalled. A
+  stalled chain that, after sampling, turns out to be far from the other
+  chains' draws (more than `control$rescue_far_z` = 5 SDs) and yet at least
+  as dense as their least dense draw - a possible second mode - is not
+  restarted: sampling is repeated with it left in place, so R-hat shows it. Both follow the M2 stress test: the
   rotated fits' divergences, in the upper tail of a small random-effect SD,
   fell from a median of 0.2-1.4% of draws (8 of 10 fits above 0.5% at the
   smallest SDs) to 0-0.04%, and chains stuck after warm-up (up to 5 in 10

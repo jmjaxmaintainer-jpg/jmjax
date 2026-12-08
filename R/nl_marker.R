@@ -140,8 +140,14 @@
 #'   steps diverge. A chain whose adapted step size ends below a tenth of
 #'   the other chains' (it did not adapt to the posterior's bulk) is
 #'   restarted from a healthy chain's adapted state before sampling
-#'   (\code{control$rescue_stuck_chains}, default \code{TRUE}), and
-#'   \code{fit$convergence$rescued_chains} records it.
+#'   (\code{control$rescue_stuck_chains}, default \code{TRUE}), with a
+#'   warning; \code{fit$convergence$rescued_chains} records where it
+#'   stalled. After sampling, that point is placed against the other
+#'   chains' draws. If it is far from them (more than
+#'   \code{control$rescue_far_z}, default 5, SDs on a population-level
+#'   parameter) and yet at least as dense as their least dense draw, it may
+#'   be a separate mode: sampling is repeated with that chain left where it
+#'   was, so R-hat shows it, and the warning says so.
 #' @examples
 #' nl_marker(sld ~ sf, params = list(ks = ~ arm, kg = ~ arm))
 #' @export

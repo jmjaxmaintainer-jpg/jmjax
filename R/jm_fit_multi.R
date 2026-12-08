@@ -504,6 +504,7 @@
   res <- do.call(backend$multi_model$fit_nuts_multi, args)
 
   cv <- res$convergence
+  .jmjax_rescue_warning(cv$rescued_chains)
   cv$precision <- .backend_precision()
   cv$prefit <- as.list(prefit)
   structure(
@@ -553,4 +554,34 @@
         list(long = dls, surv = data_surv)
     ),
     class = "jmjax")
+}
+
+
+# A warning for each chain that stalled in warm-up (fit_nuts_multi's
+# _sample_with_rescue): restarted, or left in place as a possible separate
+# mode. The details are in fit$convergence$rescued_chains.
+.jmjax_rescue_warning <- function(rc) {
+  for (r in rc) {
+    z <- r$max_abs_z %||% NA_real_
+    where <- if (is.finite(z)) {
+      sprintf("%.1f SDs from the other chains' draws on %s", z, r$max_abs_z_site %||% "?")
+    } else "at an unknown distance from the other chains' draws"
+    dens <- r$density_rank %||% NA_real_
+    dens_txt <- if (!is.finite(dens)) "" else if (dens >= 1) {
+      ", with a lower posterior density than every one of their draws"
+    } else sprintf(", with a higher posterior density than %.1f%% of their draws",
+                   100 * (1 - dens))
+    head <- sprintf("chain %d stalled in warm-up (step size %.2g of chain %d's), %s%s",
+                    r$chain, r$step_size / r$source_step_size, r$restarted_from, where, dens_txt)
+    if (isTRUE(r$restarted)) {
+      warning(head, ". It was restarted from chain ", r$restarted_from,
+              "'s adapted state before sampling. See fit$convergence$rescued_chains; ",
+              "control$rescue_stuck_chains = FALSE turns the restart off.", call. = FALSE)
+    } else {
+      warning(head, ": possibly a separate mode, so it was NOT restarted, and its draws ",
+              "are in the fit (check R-hat). See fit$convergence$rescued_chains.",
+              call. = FALSE)
+    }
+  }
+  invisible(NULL)
 }
