@@ -41,6 +41,9 @@ if tuple(int(v) for v in matplotlib.__version__.split(".")[:2]) < (3, 7):
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 DEV = os.path.dirname(HERE)
+# FIG_OUTDIR: where the figures are written (default: next to this script)
+OUTF = os.environ.get("FIG_OUTDIR") or HERE
+os.makedirs(OUTF, exist_ok=True)
 sys.path.insert(0, DEV)
 from theory_rotation_toy import design, posterior, intercept_basis  # noqa: E402
 
@@ -77,11 +80,11 @@ def save(fig, name):
     _check_text(fig, name)
     w, h = fig.get_size_inches()
     for ext in ("pdf", "png"):
-        fig.savefig(os.path.join(HERE, f"{name}.{ext}"))
+        fig.savefig(os.path.join(OUTF, f"{name}.{ext}"))
     try:                                   # grayscale twin for the B/W check
         from PIL import Image, ImageOps
-        im = Image.open(os.path.join(HERE, f"{name}.png"))
-        ImageOps.grayscale(im).save(os.path.join(HERE, f"{name}_gray.png"))
+        im = Image.open(os.path.join(OUTF, f"{name}.png"))
+        ImageOps.grayscale(im).save(os.path.join(OUTF, f"{name}_gray.png"))
     except Exception as e:                 # Pillow ships with Matplotlib; just in case
         print(f"  (no grayscale preview: {e})")
     print(f"  saved {name}: {w:.2f} x {h:.2f} in, all text >= {MIN_PT} pt")
@@ -241,10 +244,17 @@ def fig2(metric="grad", name="fig2_gain"):
 # fit, 4 chains x 5000). JMbayes2's ESS/draw: dev/study_common_ess.R, its
 # draws analysed with NumPyro's estimator (3 seeds; JMbayes2's own
 # estimator gives 0.035 and 0.028).
-ALPHA = {
+ALPHA = {  # submitted values (jmjax 0.3.0, NumPyro's ESS)
     "aids": dict(R2=0.873, R2_re=0.30, jmb=0.032, jmjax=1.05),
     "pbc2": dict(R2=0.853, R2_re=0.20, jmb=0.025, jmjax=1.72),
 }
+# FIG3_ALPHA=<csv> replaces them with dev/alpha_missing_information.R's output
+# (columns dataset, R2, R2_re, jmb, jmjax; posterior's ESS from 0.6.0 on).
+if os.environ.get("FIG3_ALPHA"):
+    import csv as _csv
+    with open(os.environ["FIG3_ALPHA"]) as _fh:
+        for _r in _csv.DictReader(_fh):
+            ALPHA[_r["dataset"]] = {k: float(_r[k]) for k in ("R2", "R2_re", "jmb", "jmjax")}
 
 
 def fig3():

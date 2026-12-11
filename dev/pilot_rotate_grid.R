@@ -84,6 +84,7 @@ if (!requireNamespace("posterior", quietly = TRUE))
 if (!file.exists(.gen)) .gen <- "dev/sim_joint.R"
 if (!file.exists(.gen)) stop("cannot find sim_joint.R next to this script", call. = FALSE)
 source(.gen)
+source(file.path(dirname(.gen), "jcgs_diag.R"))
 
 .envi <- function(nm, d) {
   v <- suppressWarnings(as.integer(Sys.getenv(nm, "")))
@@ -145,6 +146,9 @@ if (Q1) {
 cells$cell <- sprintf(if (identical(GRID, "stress")) "%s_se%.1f_rho%.2f_n%d"
                       else "%s_se%.1f_rho%.1f_n%d",
                       cells$visits, cells$sigma_e, cells$rho, cells$n)
+# ROT_CELLS=<first k> keeps only the first k cells (smoke runs)
+if (nzchar(Sys.getenv("ROT_CELLS")))
+  cells <- utils::head(cells, as.integer(Sys.getenv("ROT_CELLS")))
 
 COVS  <- c("age", "sex", "trt")[seq_len(K_EXTRA)]
 LFORM <- stats::as.formula(paste("y ~ time +", paste(COVS, collapse = " + ")))
@@ -217,7 +221,8 @@ fit_one <- function(cl, arm, seed) {
   grads <- as.numeric(cv$n_grad_warmup %||% NA_real_) + as.numeric(cv$n_grad_sampling %||% NA_real_)
   step <- mean(as.numeric(unlist(cv$by_chain$step_size)))
   depth <- mean(as.numeric(unlist(cv$by_chain$mean_tree_depth)))
-  mrh  <- tryCatch(max(unlist(f$diagnostics$rhat), na.rm = TRUE), error = function(e) NA_real_)
+  # max R-hat over every population parameter, posterior's estimator
+  mrh  <- jcgs_fit_diag(f, CHAINS)$max_rhat_all
   if (grepl("rot", arm)) {
     rot <- cv$orthogonalize$rotation
     if (is.null(rot) || !isTRUE(rot$applied))

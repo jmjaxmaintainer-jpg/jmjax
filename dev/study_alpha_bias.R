@@ -64,6 +64,8 @@ suppressPackageStartupMessages({ library(jmjax); library(survival) })
 .gen  <- if (length(.self)) file.path(dirname(.self[1]), "sim_joint.R") else "dev/sim_joint.R"
 if (!file.exists(.gen)) .gen <- "dev/sim_joint.R"
 source(.gen)
+# JCGS revision (0.6.0): R-hat and ESS are posterior's, via dev/jcgs_diag.R
+source(file.path(dirname(.gen), "jcgs_diag.R"))
 
 .envi <- function(nm, d) { v <- suppressWarnings(as.integer(Sys.getenv(nm, "")))
   if (length(v) == 1L && is.finite(v) && v > 0) v else d }
@@ -132,7 +134,7 @@ fit_one <- function(cell, rep_id) {
   sim <- sim_joint(n = sp$n, seed = 7000L + rep_id, k_extra = K_EXTRA,
                    log_lambda0 = if (sp$fixed) pop_log_lambda0() else NULL)
   ctl <- list(num_warmup = WARMUP, num_samples = SAMPLES, num_chains = CHAINS,
-              seed = rep_id, progress_bar = FALSE)
+              seed = rep_id, progress_bar = FALSE, count_warmup_steps = TRUE)
   if (sp$method == "spline-PH-mcmc")
     ctl <- c(ctl, list(n_interior_knots = 5, spline_prior = "penalized",
                        rw2_implementation = "vectorized", dense_mass_spline = TRUE))
@@ -144,7 +146,9 @@ fit_one <- function(cell, rep_id) {
               random_formula = ~ time, control = ctl)
   tru <- truth_of(sim$truth)
   est <- unlist(f$estimates); se <- unlist(f$se)
-  rh  <- unlist(f$diagnostics$rhat)
+  fd  <- jcgs_fit_diag(f, CHAINS)
+  rh  <- stats::setNames(fd$pop$rhat, fd$pop$param)
+  eb  <- stats::setNames(fd$pop$ess, fd$pop$param)
   pn  <- intersect(names(tru), names(est))
   ps  <- f$posterior_samples
   qs  <- t(vapply(pn, function(p) {
@@ -161,7 +165,8 @@ fit_one <- function(cell, rep_id) {
                q025 = qs[, 1], q975 = qs[, 2],
                rhat = unname(rh[pn]),
                max_rhat_all = one(max(rh[is.finite(rh)])),
-               sec = one(f$convergence$sampling_time_sec))
+               sec = one(f$convergence$sampling_time_sec),
+               ess_bulk = unname(eb[pn]), grads = fd$grads)
   lens <- vapply(cols, length, integer(1))
   if (any(!lens %in% c(1L, length(pn))))
     stop("column length mismatch: ", paste(sprintf("%s=%d", names(lens), lens), collapse = " "),

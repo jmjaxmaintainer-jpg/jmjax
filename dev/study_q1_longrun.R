@@ -12,11 +12,13 @@
 # fits meet an explicit convergence criterion.
 #
 # CONVERGENCE CRITERION (fixed before running; override with env vars):
-#   max split R-hat over every population parameter <= LONG_RHAT (1.01), AND
-#   ESS >= LONG_MIN_ESS (400) for each reported quantity
+#   max R-hat over every population parameter <= LONG_RHAT (1.01), AND
+#   bulk and tail ESS >= LONG_MIN_ESS (400) for each reported quantity
 #   (intercept, age, time, alpha).
-# ESS and R-hat are NumPyro's estimators, via the package's own
-# recompute_site_diagnostics(), exactly as in dev/pilot_rotate_grid.R.
+# ESS and R-hat are the 'posterior' package's (ess_bulk, ess_tail, rhat),
+# through dev/jcgs_diag.R (JCGS revision, option A; until 0.6.0 they were
+# NumPyro's). Each fit also records its gradients, warm-up included
+# (control$count_warmup_steps), so ESS per 1000 gradients is reported too.
 #
 # DESIGNS (LONG_CELLS; same simulator and settings as the q1 grid):
 #   base_n300    ~9 visits,  n = 300, sigma_e = 0.3   (q1 grid: 129x)
@@ -48,6 +50,7 @@ suppressPackageStartupMessages(library(jmjax))
 .gen <- if (length(.self)) file.path(dirname(.self[1]), "sim_joint.R") else "dev/sim_joint.R"
 if (!file.exists(.gen)) .gen <- "dev/sim_joint.R"
 source(.gen)
+source(file.path(dirname(.gen), "jcgs_diag.R"))
 
 .envi <- function(nm, d) { v <- suppressWarnings(as.integer(Sys.getenv(nm, "")))
   if (length(v) == 1L && is.finite(v) && v > 0) v else d }
@@ -77,22 +80,14 @@ cells <- do.call(rbind, lapply(CELLS, function(cc) {
 }))
 LFORM <- y ~ time + age + sex
 
-as_draws <- function(v) {
-  if (is.null(v)) return(NULL)
-  if (is.list(v)) { k <- length(unlist(v[[1]]))
-    return(matrix(vapply(v, function(z) as.numeric(unlist(z)), numeric(k)), ncol = k, byrow = TRUE)) }
-  m <- as.matrix(v); storage.mode(m) <- "double"; m
-}
-site_diag <- function(M, nc) {
-  rd <- jmjax:::.get_backend()$mcmc_model$recompute_site_diagnostics(M, as.integer(nc))
-  list(ess = as.numeric(unlist(rd$n_eff)), rhat = as.numeric(unlist(rd$r_hat)))
-}
+as_draws <- jcgs_as_draws
+site_diag <- jcgs_site_diag
 ctl_for <- function(arm, seed, mult) {
   ctl <- list(n_interior_knots = 5, spline_prior = "penalized",
               rw2_implementation = "vectorized", dense_mass_spline = TRUE,
               num_warmup = if (SCALE_WU) WARMUP * mult else WARMUP,
               num_samples = BASE_S * mult, num_chains = CHAINS,
-              seed = seed, progress_bar = FALSE)
+              seed = seed, progress_bar = FALSE, count_warmup_steps = TRUE)
   if (arm == "A") ctl$rotate_absorbable <- FALSE
   if (arm == "A_rotdense") { ctl$rotate_absorbable <- TRUE; ctl$dense_mass_generator_beta <- TRUE }
   ctl
@@ -100,7 +95,8 @@ ctl_for <- function(arm, seed, mult) {
 
 COLS <- c("cell", "mult", "seed", "arm", "quantity", "est", "sd", "ess", "rhat",
           "n_draws", "ess_per_draw", "sec", "ess_per_sec", "mean_num_steps",
-          "n_divergences", "max_rhat_all", "converged")
+          "n_divergences", "max_rhat_all", "converged", "ess_tail", "grads",
+          "ess_per_kgrad", "step_size", "tree_depth")
 
 fit_one <- function(cl, arm, seed, mult) {
   sim <- sim_joint(n = cl$n, seed = 9000L + seed, k_extra = 2L, rho = 0,
@@ -119,8 +115,9 @@ fit_one <- function(cl, arm, seed, mult) {
   M <- as_draws(ps[["beta"]])[, idx, drop = FALSE]
   AL <- as_draws(ps[["alpha"]])
   d <- site_diag(cbind(M, AL[, 1]), CHAINS)
-  secs <- as.numeric(cv$sampling_time_sec %||% NA_real_)
-  mrh <- tryCatch(max(unlist(f$diagnostics$rhat), na.rm = TRUE), error = function(e) NA_real_)
+  fd <- jcgs_fit_diag(f, CHAINS)
+  secs <- fd$sec
+  mrh <- fd$max_rhat_all
   nd <- CHAINS * BASE_S * mult
   X <- cbind(M, AL[, 1])
   out <- data.frame(cell = cl$cell, mult = mult, seed = seed, arm = arm,
@@ -131,7 +128,11 @@ fit_one <- function(cl, arm, seed, mult) {
                     mean_num_steps = as.numeric(cv$mean_num_steps %||% NA_real_),
                     n_divergences = as.numeric(cv$n_divergences %||% NA_real_),
                     max_rhat_all = mrh, stringsAsFactors = FALSE)
-  out$converged <- is.finite(mrh) && mrh <= RHAT_MAX && all(out$ess >= ESS_MIN)
+  out$converged <- is.finite(mrh) && mrh <= RHAT_MAX &&
+    all(out$ess >= ESS_MIN) && all(d$ess_tail >= ESS_MIN)
+  out$ess_tail <- d$ess_tail; out$grads <- fd$grads
+  out$ess_per_kgrad <- 1000 * out$ess / fd$grads
+  out$step_size <- fd$step_size; out$tree_depth <- fd$tree_depth
   out
 }
 
@@ -145,7 +146,7 @@ jobs <- expand.grid(arm = ARMS, seed = seq_len(SEEDS), mult = MULTS,
                     i = seq_len(nrow(cells)), stringsAsFactors = FALSE)
 cat(sprintf("q1 long runs: %d cells x mult {%s} x %d seeds x 2 arms = %d fits -> %s\n",
             nrow(cells), paste(MULTS, collapse = ","), SEEDS, nrow(jobs), OUT))
-cat(sprintf("criterion: max R-hat <= %.2f and ESS >= %.0f on intercept, age, time, alpha\n",
+cat(sprintf("criterion: max R-hat <= %.2f and bulk and tail ESS >= %.0f on intercept, age, time, alpha\n",
             RHAT_MAX, ESS_MIN))
 for (r in seq_len(nrow(jobs))) {
   cl <- cells[jobs$i[r], ]; a <- jobs$arm[r]; s <- jobs$seed[r]; m <- jobs$mult[r]
@@ -169,15 +170,17 @@ cat("\nConverged fits (criterion above), by arm and run length\n")
 cv <- unique(R[, c("cell", "mult", "seed", "arm", "converged")])
 cv$converged <- as.integer(as.logical(cv$converged))
 print(stats::xtabs(converged ~ cell + mult + arm, cv))
-cat("\nRotated / unrotated, geometric mean over seeds: ESS/sec | ESS/draw   [seeds]\n")
+cat("\nRotated / unrotated, median of per-seed ratios: ESS/sec | ESS/draw | ESS/grad  [seeds]\n")
 cat("  'all' = every seed; 'both conv.' = seeds where both fits meet the criterion\n")
 for (cc in cells$cell) for (m in MULTS) for (q in c("intercept", "age", "time", "alpha")) {
   A <- R[R$cell == cc & R$mult == m & R$arm == "A" & R$quantity == q, ]
   B <- R[R$cell == cc & R$mult == m & R$arm == "A_rotdense" & R$quantity == q, ]
   x <- merge(A, B, by = "seed"); if (!nrow(x)) next
   y <- x[as.logical(x$converged.x) & as.logical(x$converged.y), ]
-  f <- function(z) if (nrow(z)) sprintf("%7.2fx | %6.2fx [%d]", gm(z$ess_per_sec.y / z$ess_per_sec.x),
-                                         gm(z$ess_per_draw.y / z$ess_per_draw.x), nrow(z)) else "      -"
+  md <- function(x) { x <- x[is.finite(x)]; if (length(x)) stats::median(x) else NA_real_ }
+  f <- function(z) if (nrow(z)) sprintf("%7.2fx | %6.2fx | %6.2fx [%d]", md(z$ess_per_sec.y / z$ess_per_sec.x),
+                                         md(z$ess_per_draw.y / z$ess_per_draw.x),
+                                         md(z$ess_per_kgrad.y / z$ess_per_kgrad.x), nrow(z)) else "      -"
   cat(sprintf("  %-12s x%d %-9s all %s   both conv. %s   unrot. ESS/draw %.3f  R-hat %.3f\n",
               cc, m, q, f(x), f(y), mean(x$ess_per_draw.x), max(x$rhat.x)))
 }

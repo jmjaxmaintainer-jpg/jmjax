@@ -159,6 +159,7 @@ suppressPackageStartupMessages({
 if (!file.exists(.gen)) .gen <- "dev/sim_joint.R"
 if (!file.exists(.gen)) stop("cannot find sim_joint.R next to this script", call. = FALSE)
 source(.gen)
+source(file.path(dirname(.gen), "jcgs_diag.R"))
 
 .envi <- function(nm, d) {
   v <- suppressWarnings(as.integer(Sys.getenv(nm, "")))
@@ -180,6 +181,9 @@ ARMS     <- .envc("CAL_ARMS", c("A", "D", "E"))
 DESIGNS  <- .envc("CAL_DESIGNS", c("linear", "mixing"))
 RHAT_MAX <- 1.05
 OUT      <- Sys.getenv("CAL_OUT", "dev/calibration_results.csv")
+# CAL_STANDARDIZE=0 fits with control$standardize_covariates = FALSE (the
+# JCGS revision's check on the beta_0 SD ratio); default: the package default.
+STANDARDIZE <- Sys.getenv("CAL_STANDARDIZE", "default")
 
 COVS <- if (K_EXTRA <= 3L) {
   c("age", "sex", "trt")[seq_len(K_EXTRA)]
@@ -231,12 +235,9 @@ true_beta <- function(lform, dl, truth) {
 }
 
 # ---- draws -> summary ---------------------------------------------------
-as_draws <- function(v) {
-  if (is.null(v)) return(NULL)
-  if (is.list(v)) return(t(vapply(v, function(z) as.numeric(unlist(z)),
-                                  numeric(length(unlist(v[[1]]))))))
-  m <- as.matrix(v); storage.mode(m) <- "double"; m
-}
+# JCGS revision (0.6.0): draws, ESS and R-hat through dev/jcgs_diag.R - ESS
+# and R-hat are posterior's (ess_bulk, ess_tail, rhat), not NumPyro's.
+as_draws <- jcgs_as_draws
 interval_row <- function(draws, truth_val) {
   q <- as.numeric(stats::quantile(draws, c(0.025, 0.10, 0.25, 0.75, 0.90, 0.975),
                                   names = FALSE, na.rm = TRUE))
@@ -260,7 +261,9 @@ fit_one <- function(design, arm, rep_id) {
   ctl <- list(n_interior_knots = 5, spline_prior = "penalized",
               rw2_implementation = "vectorized", dense_mass_spline = TRUE,
               num_warmup = WARMUP, num_samples = SAMPLES, num_chains = CHAINS,
-              seed = rep_id, progress_bar = FALSE)
+              seed = rep_id, progress_bar = FALSE, count_warmup_steps = TRUE)
+  if (STANDARDIZE == "0") ctl$standardize_covariates <- FALSE
+  if (STANDARDIZE == "1") ctl$standardize_covariates <- TRUE
   if (arm == "D") ctl$orthogonalize_b0 <- TRUE
   if (arm == "E") ctl$orthogonalize_b  <- TRUE
   # D_rot/D_dense: the rotation prototype (mcmc_model.py's
@@ -302,7 +305,8 @@ fit_one <- function(design, arm, rep_id) {
          "the truth mapping would be misaligned", call. = FALSE)
   colnames(B) <- names(bt)
 
-  rh  <- unlist(f$diagnostics$rhat)
+  fd  <- jcgs_fit_diag(f, CHAINS)
+  rh  <- stats::setNames(fd$pop$rhat, fd$pop$param)
   rh  <- rh[is.finite(rh)]
   reg <- rh[grepl("^(beta|alpha|gamma)", names(rh))]
 
@@ -311,6 +315,8 @@ fit_one <- function(design, arm, rep_id) {
     if (is.null(draws) || !length(draws)) return(invisible(NULL))
     r <- interval_row(as.numeric(draws), truth_val)
     r$param <- param
+    dd <- jcgs_site_diag(matrix(as.numeric(draws)), CHAINS)
+    r$ess_bulk <- dd$ess[1]; r$ess_tail <- dd$ess_tail[1]
     rows[[length(rows) + 1L]] <<- r
   }
   i0 <- match("(Intercept)", colnames(B))
@@ -360,10 +366,9 @@ fit_one <- function(design, arm, rep_id) {
   # its cache on jb_iter.
   out$n_sub <- N_SUB; out$warmup <- WARMUP
   out$samples <- SAMPLES; out$chains <- CHAINS
-  out[, c("design", "arm", "rep", "param", "truth", "post_mean", "post_sd",
-          "q025", "q10", "q25", "q75", "q90", "q975",
-          "cov50", "cov80", "cov95", "rhat_reg", "rhat_all", "ndiv", "sec",
-          "n_sub", "warmup", "samples", "chains")]
+  out$standardize <- STANDARDIZE
+  out$grads <- fd$grads; out$min_ess_bulk_all <- fd$min_ess_bulk_all
+  out[, EXPECTED_COLS]
 }
 
 # ---- dry run ------------------------------------------------------------
@@ -402,7 +407,9 @@ if (DRY) {
 EXPECTED_COLS <- c("design", "arm", "rep", "param", "truth", "post_mean",
                    "post_sd", "q025", "q10", "q25", "q75", "q90", "q975",
                    "cov50", "cov80", "cov95", "rhat_reg", "rhat_all", "ndiv",
-                   "sec", "n_sub", "warmup", "samples", "chains")
+                   "sec", "n_sub", "warmup", "samples", "chains",
+                   "standardize", "ess_bulk", "ess_tail", "grads",
+                   "min_ess_bulk_all")
 if (file.exists(OUT)) {
   hdr <- tryCatch(names(utils::read.csv(OUT, nrows = 1L,
                                         stringsAsFactors = FALSE)),
@@ -421,7 +428,7 @@ done <- if (file.exists(OUT)) {
 } else {
   NULL
 }
-settings_cols <- c("n_sub", "warmup", "samples", "chains")
+settings_cols <- c("n_sub", "warmup", "samples", "chains", "standardize")
 have <- function(d, a, r) {
   if (is.null(done) || !nrow(done)) return(FALSE)
   hit <- done$design == d & done$arm == a & done$rep == r
@@ -429,7 +436,8 @@ have <- function(d, a, r) {
   # match, so they are re-fitted rather than trusted.
   if (!all(settings_cols %in% names(done))) return(FALSE)
   hit <- hit & done$n_sub == N_SUB & done$warmup == WARMUP &
-         done$samples == SAMPLES & done$chains == CHAINS
+         done$samples == SAMPLES & done$chains == CHAINS &
+         as.character(done$standardize) == STANDARDIZE
   any(hit)
 }
 append_rows <- function(df) {
@@ -479,7 +487,8 @@ R <- R[R$design %in% DESIGNS & R$arm %in% ARMS, , drop = FALSE]
 if (all(settings_cols %in% names(R))) {
   n_before <- nrow(R)
   R <- R[R$n_sub == N_SUB & R$warmup == WARMUP &
-         R$samples == SAMPLES & R$chains == CHAINS, , drop = FALSE]
+         R$samples == SAMPLES & R$chains == CHAINS &
+         as.character(R$standardize) == STANDARDIZE, , drop = FALSE]
   if (nrow(R) < n_before)
     cat(sprintf("\nIgnoring %d row(s) produced under different sampler settings.\n",
                 n_before - nrow(R)))

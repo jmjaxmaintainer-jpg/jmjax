@@ -17,6 +17,14 @@
 # ESS per second uses jmjax's MCMC time (warm-up included) and JMbayes2's
 # whole jm() call, as in the paper.
 #
+# JCGS REVISION (0.6.0, option A). The reported estimator is posterior's
+# ess_bulk for every arm (ess_tail and R-hat from posterior too); NumPyro's
+# estimator is no longer computed. ess_native (each package's own) stays for
+# reference only. jmjax fits also record their gradients, warm-up included
+# (control$count_warmup_steps), for ESS per 1000 gradients; JMbayes2 (Gibbs
+# and Metropolis updates) has no gradient count, so it is compared per
+# second only.
+#
 # ARMS (same pre-fit and settings as dev/study_realdata_rotate.R):
 #   A  jmjax unrotated      R  jmjax rotated + dense block      J  JMbayes2
 #
@@ -37,10 +45,9 @@
 
 suppressPackageStartupMessages({ library(jmjax); library(nlme); library(survival) })
 if (!requireNamespace("JMbayes2", quietly = TRUE)) stop("JMbayes2 is required", call. = FALSE)
-HAVE_POSTERIOR <- requireNamespace("posterior", quietly = TRUE)
-if (!HAVE_POSTERIOR) message("package 'posterior' not installed: ess_basic/bulk/tail will be NA ",
-                             "(install.packages('posterior') to add them)")
-`%||%` <- function(a, b) if (is.null(a)) b else a
+.self <- sub("^--file=", "", grep("^--file=", commandArgs(FALSE), value = TRUE))
+.here <- if (length(.self)) dirname(.self[1]) else "dev"
+source(file.path(.here, "jcgs_diag.R"))
 .envl <- function(nm, d) { v <- Sys.getenv(nm, ""); if (nzchar(v)) strsplit(v, ",", fixed = TRUE)[[1]] else d }
 .envi <- function(nm, d) { v <- suppressWarnings(as.integer(Sys.getenv(nm, "")))
   if (length(v) == 1L && is.finite(v) && v > 0) v else d }
@@ -58,8 +65,8 @@ DRAWDIR  <- file.path(OUTDIR, "common_ess_draws")
 dir.create(DRAWDIR, showWarnings = FALSE, recursive = TRUE)
 CSV <- file.path(OUTDIR, "common_ess.csv")
 COLS <- c("dataset", "seed", "arm", "param", "est", "sd", "n_draws", "chains", "sec",
-          "mean_num_steps", "ess_numpyro", "rhat_numpyro", "ess_basic", "ess_bulk",
-          "ess_tail", "ess_native")
+          "mean_num_steps", "rhat", "ess_bulk", "ess_tail", "ess_native", "grads",
+          "ess_per_kgrad")
 
 # ---- data and settings: identical to dev/study_realdata_rotate.R -------------
 load_data <- function(ds) {
@@ -93,19 +100,14 @@ jx_control <- function(arm, seed) {
   ctl <- list(n_interior_knots = 5, spline_prior = "penalized",
               rw2_implementation = "vectorized", dense_mass_spline = TRUE,
               num_warmup = WARMUP, num_samples = SAMPLES, num_chains = CHAINS,
-              seed = seed, progress_bar = FALSE)
+              seed = seed, progress_bar = FALSE, count_warmup_steps = TRUE)
   if (arm == "R") { ctl$rotate_absorbable <- TRUE; ctl$dense_mass_generator_beta <- TRUE }
   if (arm == "A") ctl$rotate_absorbable <- FALSE
   ctl
 }
 
 # ---- draws -------------------------------------------------------------------
-as_draws <- function(v) {
-  if (is.null(v)) return(NULL)
-  if (is.list(v)) { k <- length(unlist(v[[1]]))
-    return(matrix(vapply(v, function(z) as.numeric(unlist(z)), numeric(k)), ncol = k, byrow = TRUE)) }
-  m <- as.matrix(v); storage.mode(m) <- "double"; m
-}
+as_draws <- jcgs_as_draws
 name_cols <- function(M, prefix) {
   if (is.null(M)) return(NULL)
   colnames(M) <- if (ncol(M) == 1 && prefix == "alpha") "alpha" else sprintf("%s_%d", prefix, seq_len(ncol(M)) - 1L)
@@ -125,6 +127,8 @@ draws_jx <- function(ds, d, pf, arm, seed) {
   list(draws = M, chains = CHAINS, n_per_chain = SAMPLES, params = colnames(M),
        sec = as.numeric(cv$sampling_time_sec %||% NA_real_),
        mean_num_steps = as.numeric(cv$mean_num_steps %||% NA_real_),
+       grads = as.numeric(cv$n_grad_warmup %||% NA_real_) +
+               as.numeric(cv$n_grad_sampling %||% NA_real_),
        native = setNames(as.numeric(native[colnames(M)]), colnames(M)))
 }
 # JMbayes2 keeps its samples in jb$mcmc, one component per parameter block,
@@ -152,27 +156,21 @@ draws_jb <- function(ds, d, pf, seed) {
   st <- jb$statistics$Effective_Size
   native <- c(st$betas1, st$alphas[1], st$gammas)
   list(draws = M, chains = b$chains, n_per_chain = b$n, params = colnames(M),
-       sec = as.numeric(tm[["elapsed"]]), mean_num_steps = NA_real_,
+       sec = as.numeric(tm[["elapsed"]]), mean_num_steps = NA_real_, grads = NA_real_,
        native = setNames(as.numeric(native)[seq_len(ncol(M))], colnames(M)))
 }
 
 # ---- ESS ---------------------------------------------------------------------
 ess_rows <- function(obj, ds, seed, arm) {
-  M <- obj$draws; nc <- obj$chains; n <- obj$n_per_chain
-  rd <- jmjax:::.get_backend()$mcmc_model$recompute_site_diagnostics(M, as.integer(nc))
-  e_np <- as.numeric(unlist(rd$n_eff)); r_np <- as.numeric(unlist(rd$r_hat))
-  pstat <- function(fun) vapply(seq_len(ncol(M)), function(j) {
-    if (!HAVE_POSTERIOR) return(NA_real_)
-    fun(matrix(M[, j], nrow = n, ncol = nc))       # iterations x chains
-  }, numeric(1))
+  M <- obj$draws; nc <- obj$chains
+  d <- jcgs_site_diag(M, nc)
+  g <- obj$grads %||% NA_real_
   data.frame(dataset = ds, seed = seed, arm = arm, param = colnames(M),
              est = colMeans(M), sd = apply(M, 2, stats::sd), n_draws = nrow(M),
              chains = nc, sec = obj$sec, mean_num_steps = obj$mean_num_steps,
-             ess_numpyro = e_np, rhat_numpyro = r_np,
-             ess_basic = pstat(function(x) posterior::ess_basic(x)),
-             ess_bulk  = pstat(function(x) posterior::ess_bulk(x)),
-             ess_tail  = pstat(function(x) posterior::ess_tail(x)),
+             rhat = unname(d$rhat), ess_bulk = unname(d$ess), ess_tail = unname(d$ess_tail),
              ess_native = as.numeric(obj$native[colnames(M)]),
+             grads = g, ess_per_kgrad = 1000 * unname(d$ess) / g,
              stringsAsFactors = FALSE, row.names = NULL)
 }
 
@@ -201,35 +199,42 @@ for (ds in DATASETS) {
     utils::write.table(rows[, COLS], CSV, sep = ",", row.names = FALSE,
                        col.names = !file.exists(CSV), append = file.exists(CSV))
     al <- rows[rows$param == "alpha", ]
-    cat(sprintf("   %s seed %d %s: %7.1fs | alpha ESS numpyro %7.0f native %7.0f bulk %s | %d draws\n",
-                ds, s, a, obj$sec, al$ess_numpyro, al$ess_native,
-                if (is.na(al$ess_bulk)) "-" else sprintf("%.0f", al$ess_bulk), nrow(obj$draws)))
+    cat(sprintf("   %s seed %d %s: %7.1fs | alpha ESS bulk %7.0f (native %7.0f) | max R-hat %.3f | %d draws\n",
+                ds, s, a, obj$sec, al$ess_bulk, al$ess_native, max(rows$rhat), nrow(obj$draws)))
   }
 }
 
 # ---- summary -----------------------------------------------------------------
+# Paired ratios: median over seeds of the per-seed ratio (the paper's
+# convention), ESS = posterior's ess_bulk for every arm.
 R <- utils::read.csv(CSV, stringsAsFactors = FALSE)
 R <- R[R$dataset %in% DATASETS, ]
-gm <- function(x) { x <- x[is.finite(x) & x > 0]; if (length(x)) exp(mean(log(x))) else NA_real_ }
-est <- c("ess_numpyro", "ess_bulk", "ess_native")
+md <- function(x) { x <- x[is.finite(x) & x > 0]; if (length(x)) stats::median(x) else NA_real_ }
+fx <- function(v) if (is.na(v)) "-" else sprintf("%.2fx", v)
 for (ds in DATASETS) {
   X <- R[R$dataset == ds, ]; if (!nrow(X)) next
-  cat(sprintf("\n==================== %s: ESS/sec ratios, geometric mean over seeds ====================\n", ds))
-  cat(sprintf("%-9s %-9s %12s %12s %12s\n", "param", "ratio", "numpyro", "bulk", "native"))
-  for (p in unique(X$param)) for (pr in list(c("R", "J"), c("A", "J"), c("R", "A"))) {
-    num <- X[X$param == p & X$arm == pr[1], ]; den <- X[X$param == p & X$arm == pr[2], ]
-    m <- merge(num, den, by = "seed"); if (!nrow(m)) next
-    v <- vapply(est, function(e) gm((m[[paste0(e, ".x")]] / m$sec.x) / (m[[paste0(e, ".y")]] / m$sec.y)),
-                numeric(1))
-    cat(sprintf("%-9s %-9s %12s %12s %12s\n", p, paste0(pr[1], "/", pr[2]),
-                ifelse(is.na(v), "-", sprintf("%.2fx", v))[1], ifelse(is.na(v), "-", sprintf("%.2fx", v))[2],
-                ifelse(is.na(v), "-", sprintf("%.2fx", v))[3]))
+  cat(sprintf("\n========== %s: paired ratios, median over seeds (ESS = posterior::ess_bulk) ==========\n", ds))
+  cat(sprintf("%-9s %10s %10s %10s %12s %10s\n", "param", "R/J sec", "A/J sec", "R/A sec",
+              "R/A grad", "native R/J"))
+  for (p in unique(X$param)) {
+    rr <- function(a, b, col, den) {
+      m <- merge(X[X$param == p & X$arm == a, ], X[X$param == p & X$arm == b, ], by = "seed")
+      if (!nrow(m)) return(NA_real_)
+      if (den == "sec") md((m[[paste0(col, ".x")]] / m$sec.x) / (m[[paste0(col, ".y")]] / m$sec.y))
+      else md(m$ess_per_kgrad.x / m$ess_per_kgrad.y)
+    }
+    cat(sprintf("%-9s %10s %10s %10s %12s %10s\n", p, fx(rr("R", "J", "ess_bulk", "sec")),
+                fx(rr("A", "J", "ess_bulk", "sec")), fx(rr("R", "A", "ess_bulk", "sec")),
+                fx(rr("R", "A", "ess_bulk", "grad")), fx(rr("R", "J", "ess_native", "sec"))))
   }
-  cat("ESS per draw by arm (numpyro estimator), alpha: ",
+  cat("ESS per draw (bulk), alpha: ",
       paste(sprintf("%s %.3f", c("A", "R", "J"),
-                    vapply(c("A", "R", "J"), function(a) mean(X$ess_numpyro[X$arm == a & X$param == "alpha"] /
-                                                          X$n_draws[X$arm == a & X$param == "alpha"]), numeric(1))),
+                    vapply(c("A", "R", "J"), function(a) {
+                      z <- X[X$arm == a & X$param == "alpha", ]
+                      if (nrow(z)) mean(z$ess_bulk / z$n_draws) else NA_real_ }, numeric(1))),
             collapse = " | "), "\n", sep = "")
+  cat(sprintf("max R-hat: %s\n", paste(vapply(c("A", "R", "J"), function(a) {
+    z <- X$rhat[X$arm == a]; sprintf("%s %.3f", a, if (length(z)) max(z) else NA) }, ""), collapse = " | ")))
 }
-cat("\n'numpyro' and 'bulk' apply ONE estimator to every arm; 'native' reproduces the paper's\n",
-    "mixed-estimator comparison. If the three columns agree, the estimator was not driving the ratios.\n", sep = "")
+cat("\n'native R/J' uses each package's own ESS (the submitted paper's mixed-estimator\n",
+    "comparison), for reference only.\n", sep = "")

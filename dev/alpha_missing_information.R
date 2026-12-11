@@ -32,11 +32,15 @@
 # ==============================================================================
 
 suppressPackageStartupMessages({ library(jmjax); library(nlme); library(survival) })
-`%||%` <- function(a, b) if (is.null(a)) b else a
-CHAINS  <- 4L; WARMUP <- 1000L
+# JCGS revision (0.6.0): measured ESS per draw is posterior's ess_bulk, for
+# jmjax here and for JMbayes2 in REAL_TAG's file (dev/study_realdata_rotate.R).
+.self <- sub("^--file=", "", grep("^--file=", commandArgs(FALSE), value = TRUE))
+source(file.path(if (length(.self)) dirname(.self[1]) else "dev", "jcgs_diag.R"))
+CHAINS  <- 4L; WARMUP <- as.integer(Sys.getenv("AMI_WARMUP", "1000"))
 SAMPLES <- as.integer(Sys.getenv("AMI_SAMPLES", "5000"))
 OUTDIR  <- Sys.getenv("REAL_OUTDIR", path.expand("~/Documents/R/jmjax_results"))
-JCSV    <- file.path(OUTDIR, "study_realdata_rotate.csv")
+# JMbayes2's measured alpha ESS per draw: AMI_JCSV, default REAL_TAG's file
+JCSV    <- Sys.getenv("AMI_JCSV", file.path(OUTDIR, Sys.getenv("REAL_TAG", "study_realdata_rotate.csv")))
 
 load_data <- function(ds) {
   if (ds == "aids") {
@@ -79,6 +83,9 @@ jb <- if (file.exists(JCSV)) utils::read.csv(JCSV, stringsAsFactors = FALSE) els
 SKIP <- c("alpha", "b_std", "b_gen_U", "b_gen_V", "b0_gen_u", "b0_gen_v",
           "b_std_rest", "beta_corrected", "b_raw", "L_corr")
 
+# one row per dataset for dev/figures/make_figures.py (FIG3_ALPHA=<this file>)
+OUTCSV <- file.path(OUTDIR, Sys.getenv("AMI_TAG", "alpha_missing_information.csv"))
+res <- list()
 cat("\nFraction of alpha's posterior variance explained by the other parameters\n")
 cat("(adjusted R^2; = lag-1 autocorrelation of an ideal blocked sampler for alpha)\n\n")
 for (ds in c("aids", "pbc2")) {
@@ -107,8 +114,9 @@ for (ds in c("aids", "pbc2")) {
   pred <- (1 - r_all[["r2"]]) / (1 + r_all[["r2"]])
   jess <- if (!is.null(jb)) {
     x <- jb[jb$dataset == ds & jb$arm == "J" & jb$param == "alpha", ]
-    if (nrow(x)) mean(x$ess / x$n_draws) else NA } else NA
-  own <- unlist(f$diagnostics$ess)[["alpha"]] / (CHAINS * SAMPLES)
+    e <- if ("ess_bulk" %in% names(x)) x$ess_bulk else x$ess
+    if (nrow(x)) mean(e / x$n_draws) else NA } else NA
+  own <- jcgs_site_diag(matrix(a), CHAINS)$ess[1] / (CHAINS * SAMPLES)
   cat(sprintf("%-5s draws %d | R^2(alpha | everything else) %.3f  [%d regressors]\n",
               ds, length(a), r_all[["r2"]], as.integer(r_all[["p"]])))
   cat(sprintf("      R^2(alpha | random effects only) %.3f | R^2(alpha | survival block only) %.3f\n",
@@ -117,4 +125,9 @@ for (ds in c("aids", "pbc2")) {
   cat(sprintf("      JMbayes2, measured alpha ESS/draw               %s\n",
               if (is.na(jess)) "- (run dev/study_realdata_rotate.R with REAL_ARMS=A,R,J)" else sprintf("%.3f", jess)))
   cat(sprintf("      jmjax NUTS (rotated), measured alpha ESS/draw   %.3f\n\n", own))
+  res[[ds]] <- data.frame(dataset = ds, R2 = r_all[["r2"]], R2_re = r_b[["r2"]],
+                          R2_surv = r_s[["r2"]], jmb = jess, jmjax = own,
+                          draws = length(a), stringsAsFactors = FALSE)
 }
+utils::write.csv(do.call(rbind, res), OUTCSV, row.names = FALSE)
+cat("Wrote", OUTCSV, "\n")

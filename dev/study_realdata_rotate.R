@@ -23,6 +23,12 @@
 # "rotated fit vs JMbayes2 on the regression coefficients" comparison of
 # vignette Section 8.3. Its time includes JMbayes2's whole jm() call.
 #
+# JCGS REVISION (0.6.0, option A). ESS and R-hat are posterior's (ess_bulk,
+# ess_tail, rhat) for every arm, JMbayes2 included (from its saved chains),
+# through dev/jcgs_diag.R. jmjax fits record their gradients, warm-up
+# included, for ESS per 1000 gradients. Ratios are medians over seeds of the
+# per-seed ratios.
+#
 # USAGE (resumable; results go to REAL_OUTDIR, default ~/Documents/R/jmjax_results):
 #   Rscript dev/study_realdata_rotate.R                      # aids + pbc2, A and R, 3 seeds
 #   REAL_ARMS=A,R,J REAL_SEEDS=2 caffeinate -i Rscript dev/study_realdata_rotate.R
@@ -36,7 +42,8 @@ suppressPackageStartupMessages({
 })
 if (!requireNamespace("JMbayes2", quietly = TRUE))
   stop("JMbayes2 is required (it provides the aids and pbc2 data).", call. = FALSE)
-`%||%` <- function(a, b) if (is.null(a)) b else a
+.self <- sub("^--file=", "", grep("^--file=", commandArgs(FALSE), value = TRUE))
+source(file.path(if (length(.self)) dirname(.self[1]) else "dev", "jcgs_diag.R"))
 
 .envl <- function(nm, d) { v <- Sys.getenv(nm, ""); if (nzchar(v)) strsplit(v, ",", fixed = TRUE)[[1]] else d }
 .envi <- function(nm, d) {
@@ -57,7 +64,8 @@ dir.create(OUTDIR, showWarnings = FALSE, recursive = TRUE)
 CSV <- file.path(OUTDIR, Sys.getenv("REAL_TAG", "study_realdata_rotate.csv"))
 
 EXPECTED_COLS <- c("dataset", "seed", "arm", "param", "est", "sd", "ess",
-                   "rhat", "sec", "n_draws", "mean_num_steps")
+                   "rhat", "sec", "n_draws", "mean_num_steps", "ess_tail", "grads",
+                   "ess_per_kgrad", "step_size", "tree_depth", "n_divergences")
 
 # ---- data --------------------------------------------------------------------
 load_data <- function(ds) {
@@ -95,7 +103,7 @@ jx_control <- function(arm, seed) {
   ctl <- list(n_interior_knots = 5, spline_prior = "penalized",
               rw2_implementation = "vectorized", dense_mass_spline = TRUE,
               num_warmup = WARMUP, num_samples = SAMPLES, num_chains = CHAINS,
-              seed = seed, progress_bar = FALSE)
+              seed = seed, progress_bar = FALSE, count_warmup_steps = TRUE)
   if (arm == "R") { ctl$rotate_absorbable <- TRUE; ctl$dense_mass_generator_beta <- TRUE }
   # A is the UNROTATED fit (the rotation is now the default; opt out so the
   # arm stays what it was).
@@ -112,16 +120,15 @@ fit_jx <- function(ds, d, pf, arm, seed) {
   if (arm == "R" && !isTRUE(cv$orthogonalize$rotation$applied))
     stop("arm R: rotation not applied - reinstall the backend (bash dev/install_jmjax.sh)",
          call. = FALSE)
-  est <- unlist(f$estimates); se <- unlist(f$se)
-  ess <- unlist(f$diagnostics$ess); rh <- unlist(f$diagnostics$rhat)
-  nm <- names(est)[grepl(POP, names(est))]
-  data.frame(dataset = ds, seed = seed, arm = arm, param = nm,
-             est = as.numeric(est[nm]), sd = as.numeric(se[nm]),
-             ess = as.numeric(ess[nm]), rhat = as.numeric(rh[nm]),
-             sec = as.numeric(cv$sampling_time_sec %||% NA_real_),
-             n_draws = CHAINS * SAMPLES,
-             mean_num_steps = as.numeric(cv$mean_num_steps %||% NA_real_),
-             stringsAsFactors = FALSE)
+  fd <- jcgs_fit_diag(f, CHAINS)
+  P <- fd$pop[grepl(POP, fd$pop$param), ]
+  data.frame(dataset = ds, seed = seed, arm = arm, param = P$param,
+             est = P$est, sd = P$sd, ess = P$ess, rhat = P$rhat,
+             sec = fd$sec, n_draws = CHAINS * SAMPLES,
+             mean_num_steps = fd$mean_num_steps, ess_tail = P$ess_tail,
+             grads = fd$grads, ess_per_kgrad = 1000 * P$ess / fd$grads,
+             step_size = fd$step_size, tree_depth = fd$tree_depth,
+             n_divergences = fd$n_divergences, stringsAsFactors = FALSE)
 }
 
 fit_jb <- function(ds, d, pf, seed) {
@@ -130,20 +137,24 @@ fit_jb <- function(ds, d, pf, seed) {
                                        n_iter = JB_ITER, n_burnin = JB_BURN,
                                        control = list(Bsplines_degree = 3,
                                                       base_hazard_segments = 6, seed = seed)))
-  st <- jb$statistics
+  # posterior's diagnostics from JMbayes2's saved chains (jb$mcmc: one
+  # component per block, each a list of per-chain matrices)
   pick <- function(block, prefix) {
-    m <- st$Mean[[block]]; if (is.null(m)) return(NULL)
-    s <- st$SD[[block]]; e <- st$Effective_Size[[block]]; r <- st$Rhat[[block]]
-    r <- if (is.matrix(r)) r[, 1] else r
-    data.frame(param = sprintf("%s%d", prefix, seq_along(m) - 1L),
-               est = as.numeric(m), sd = as.numeric(s), ess = as.numeric(e),
-               rhat = as.numeric(r), stringsAsFactors = FALSE)
+    x <- jb$mcmc[[block]]; if (is.null(x)) return(NULL)
+    ch <- if (is.matrix(x) || inherits(x, "mcmc")) list(as.matrix(x)) else lapply(x, as.matrix)
+    M <- do.call(rbind, ch)
+    d <- jcgs_site_diag(M, length(ch))
+    data.frame(param = sprintf("%s%d", prefix, seq_len(ncol(M)) - 1L),
+               est = colMeans(M), sd = apply(M, 2, stats::sd), ess = unname(d$ess),
+               rhat = unname(d$rhat), ess_tail = unname(d$ess_tail),
+               row.names = NULL, stringsAsFactors = FALSE)
   }
   out <- rbind(pick("betas1", "beta_"), pick("gammas", "gamma_"))
   a <- pick("alphas", "alpha"); if (!is.null(a)) { a$param <- "alpha"; out <- rbind(out, a[1, ]) }
   cbind(data.frame(dataset = ds, seed = seed, arm = "J", stringsAsFactors = FALSE),
         out, sec = as.numeric(tm[["elapsed"]]), n_draws = CHAINS * (JB_ITER - JB_BURN),
-        mean_num_steps = NA_real_)
+        mean_num_steps = NA_real_, grads = NA_real_, ess_per_kgrad = NA_real_,
+        step_size = NA_real_, tree_depth = NA_real_, n_divergences = NA_real_)
 }
 
 # ---- run (resumable) ----------------------------------------------------------
@@ -182,22 +193,24 @@ for (ds in DATASETS) {
 R <- utils::read.csv(CSV, stringsAsFactors = FALSE)
 R <- R[R$dataset %in% DATASETS & R$arm %in% ARMS, ]
 R$ess_per_sec <- R$ess / R$sec
-gm <- function(x) { x <- x[is.finite(x) & x > 0]; if (length(x)) exp(mean(log(x))) else NA_real_ }
+# paired ratios: median over seeds of the per-seed ratio (the paper's convention)
+gm <- function(x) { x <- x[is.finite(x) & x > 0]; if (length(x)) stats::median(x) else NA_real_ }
 for (ds in DATASETS) {
   X <- R[R$dataset == ds, ]; if (!nrow(X)) next
   cat(sprintf("\n==================== %s ====================\n", ds))
-  cat(sprintf("%-10s %11s %11s %9s %9s %11s %9s\n", "param", "A ESS/s", "R ESS/s", "R/A",
-              "z(A,R)", "J ESS/s", "R/J"))
+  cat(sprintf("%-10s %11s %11s %9s %9s %9s %11s %9s\n", "param", "A ESS/s", "R ESS/s", "R/A",
+              "R/A grad", "z(A,R)", "J ESS/s", "R/J"))
   for (p in unique(X$param[X$arm == "A"])) {
     g <- function(a) X[X$arm == a & X$param == p, ]
     A <- g("A"); Rr <- g("R"); J <- g("J")
     pr <- merge(A, Rr, by = "seed")
     ratio <- if (nrow(pr)) gm(pr$ess_per_sec.y / pr$ess_per_sec.x) else NA
+    ratio_g <- if (nrow(pr)) gm(pr$ess_per_kgrad.y / pr$ess_per_kgrad.x) else NA
     # agreement: mean difference over seeds in units of its Monte Carlo SE
     z <- if (nrow(pr)) mean(pr$est.y - pr$est.x) /
            sqrt(mean(pr$sd.x^2 / pr$ess.x + pr$sd.y^2 / pr$ess.y) / nrow(pr)) else NA
-    cat(sprintf("%-10s %11.1f %11.1f %8.2fx %9.2f %11s %9s\n", p,
-                mean(A$ess_per_sec), mean(Rr$ess_per_sec %||% NA), ratio, z,
+    cat(sprintf("%-10s %11.1f %11.1f %8.2fx %8.2fx %9.2f %11s %9s\n", p,
+                mean(A$ess_per_sec), mean(Rr$ess_per_sec %||% NA), ratio, ratio_g, z,
                 if (nrow(J)) sprintf("%.1f", mean(J$ess_per_sec)) else "-",
                 if (nrow(J) && nrow(Rr)) sprintf("%.2fx", mean(Rr$ess_per_sec) / mean(J$ess_per_sec)) else "-"))
   }
