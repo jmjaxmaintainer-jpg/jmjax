@@ -67,7 +67,16 @@
 #     caffeinate -i Rscript dev/pilot_rotate_grid.R      # 42 fits, ~20-30 min
 # ==============================================================================
 
+# JCGS REVISION (jmjax 0.6.0). ESS and R-hat are posterior's (ess_bulk,
+# ess_tail, rhat on the raw draws, chains kept apart) - the paper's one
+# estimator - instead of NumPyro's. Every fit also records its gradients
+# (leapfrog steps of warm-up and sampling, control$count_warmup_steps), the
+# adapted step size and the mean tree depth, so efficiency is reported per
+# gradient (the method) as well as per second (the method and the engine).
+# The result files have new columns; write them to a new ROT_OUT.
 suppressPackageStartupMessages(library(jmjax))
+if (!requireNamespace("posterior", quietly = TRUE))
+  stop("package 'posterior' is required (install.packages('posterior'))", call. = FALSE)
 `%||%` <- function(a, b) if (is.null(a)) b else a
 
 .self <- sub("^--file=", "", grep("^--file=", commandArgs(FALSE), value = TRUE))
@@ -152,16 +161,21 @@ as_draws <- function(v) {
   }
   m <- as.matrix(v); storage.mode(m) <- "double"; m
 }
+# posterior's diagnostics per column of a draws x k matrix whose rows are
+# chain-major (chain 1's draws, then chain 2's, ...), as jm_fit returns them.
 site_diag <- function(M, nc) {
-  rd <- jmjax:::.get_backend()$mcmc_model$recompute_site_diagnostics(M, as.integer(nc))
-  list(ess = as.numeric(unlist(rd$n_eff)), rhat = as.numeric(unlist(rd$r_hat)))
+  n <- nrow(M) / nc
+  per <- function(f) vapply(seq_len(ncol(M)), function(j)
+    suppressWarnings(f(matrix(M[, j], nrow = n, ncol = nc))), numeric(1))
+  list(ess = per(posterior::ess_bulk), ess_tail = per(posterior::ess_tail),
+       rhat = per(posterior::rhat))
 }
 
 arm_control <- function(arm, seed) {
   ctl <- list(n_interior_knots = 5, spline_prior = "penalized",
               rw2_implementation = "vectorized", dense_mass_spline = TRUE,
               num_warmup = WARMUP, num_samples = SAMPLES, num_chains = CHAINS,
-              seed = seed, progress_bar = FALSE)
+              seed = seed, progress_bar = FALSE, count_warmup_steps = TRUE)
   if (startsWith(arm, "D")) ctl$orthogonalize_b0 <- TRUE
   if (startsWith(arm, "E")) ctl$orthogonalize_b  <- TRUE
   if (arm %in% c("D_rot", "E_rot0"))     ctl$orthogonalize_b0_rotate  <- TRUE
@@ -179,7 +193,8 @@ arm_control <- function(arm, seed) {
 EXPECTED_COLS <- c("cell", "visits", "sigma_e", "rho", "n", "seed", "arm",
                    "quantity", "est", "sd", "ess", "rhat", "ess_per_sec",
                    "sec", "mean_num_steps", "n_divergences", "max_rhat_all",
-                   "mean_visits")
+                   "mean_visits", "ess_tail", "grads", "ess_per_kgrad",
+                   "step_size", "tree_depth")
 
 fit_one <- function(cl, arm, seed) {
   sim <- sim_joint(n = cl$n, seed = 9000L + seed, k_extra = K_EXTRA,
@@ -199,6 +214,9 @@ fit_one <- function(cl, arm, seed) {
   secs <- as.numeric(cv$sampling_time_sec %||% NA_real_)
   mns  <- as.numeric(cv$mean_num_steps %||% NA_real_)
   ndiv <- as.numeric(cv$n_divergences %||% NA_real_)
+  grads <- as.numeric(cv$n_grad_warmup %||% NA_real_) + as.numeric(cv$n_grad_sampling %||% NA_real_)
+  step <- mean(as.numeric(unlist(cv$by_chain$step_size)))
+  depth <- mean(as.numeric(unlist(cv$by_chain$mean_tree_depth)))
   mrh  <- tryCatch(max(unlist(f$diagnostics$rhat), na.rm = TRUE), error = function(e) NA_real_)
   if (grepl("rot", arm)) {
     rot <- cv$orthogonalize$rotation
@@ -220,17 +238,18 @@ fit_one <- function(cl, arm, seed) {
   AL <- as_draws(ps[["alpha"]])
   da <- site_diag(AL, CHAINS)
 
-  mk <- function(q, x, ess, rhat) data.frame(
+  mk <- function(q, x, ess, rhat, ess_tail) data.frame(
     cell = cl$cell, visits = cl$visits, sigma_e = cl$sigma_e, rho = cl$rho,
     n = cl$n, seed = seed, arm = arm, quantity = q,
     est = mean(x), sd = stats::sd(x), ess = ess, rhat = rhat,
     ess_per_sec = ess / secs, sec = secs, mean_num_steps = mns,
     n_divergences = ndiv, max_rhat_all = mrh, mean_visits = mv,
-    stringsAsFactors = FALSE)
-  out <- rbind(mk("intercept", M[, i0], d$ess[1], d$rhat[1]),
-               mk("time",      M[, it], d$ess[2], d$rhat[2]),
-               mk("alpha",     AL[, 1], da$ess[1], da$rhat[1]))
-  if (Q1) out <- rbind(out, mk("age", M[, ia], d$ess[3], d$rhat[3]))
+    ess_tail = ess_tail, grads = grads, ess_per_kgrad = 1000 * ess / grads,
+    step_size = step, tree_depth = depth, stringsAsFactors = FALSE)
+  out <- rbind(mk("intercept", M[, i0], d$ess[1], d$rhat[1], d$ess_tail[1]),
+               mk("time",      M[, it], d$ess[2], d$rhat[2], d$ess_tail[2]),
+               mk("alpha",     AL[, 1], da$ess[1], da$rhat[1], da$ess_tail[1]))
+  if (Q1) out <- rbind(out, mk("age", M[, ia], d$ess[3], d$rhat[3], d$ess_tail[3]))
   out
 }
 
@@ -259,9 +278,10 @@ for (r in seq_len(nrow(jobs))) {
   if (is.null(rows)) next
   utils::write.table(rows[, EXPECTED_COLS], OUT, sep = ",", row.names = FALSE,
                      col.names = !file.exists(OUT), append = file.exists(OUT))
-  cat(sprintf("  [%3d/%d] %-26s %-9s seed %d  %5.1fs  ess/s int %7.1f time %7.1f\n",
+  cat(sprintf("  [%3d/%d] %-26s %-9s seed %d  %5.1fs  ESS per 1000 grad: int %6.2f time %6.2f | ess/s int %7.1f time %7.1f\n",
               r, nrow(jobs), cl$cell, a, s,
               as.numeric(difftime(Sys.time(), t0, units = "secs")),
+              rows$ess_per_kgrad[1], rows$ess_per_kgrad[2],
               rows$ess_per_sec[1], rows$ess_per_sec[2]))
 }
 
@@ -285,12 +305,15 @@ if (nrow(bad_fit)) {
               length(unique(paste(bad_fit$cell, bad_fit$seed)))))
 }
 
-agg <- stats::aggregate(cbind(ess_per_sec, sec, mean_num_steps) ~ cell + arm + quantity,
+METRIC <- Sys.getenv("ROT_METRIC", "grad")      # summary ratios per gradient (default) or per second
+R$eff <- if (identical(METRIC, "sec")) R$ess_per_sec else R$ess_per_kgrad
+cat(sprintf("\nRatios below: ESS per %s\n", if (identical(METRIC, "sec")) "second" else "gradient"))
+agg <- stats::aggregate(cbind(eff, ess_per_sec, sec, mean_num_steps) ~ cell + arm + quantity,
                         data = R, FUN = function(x) mean(x, na.rm = TRUE),
                         na.action = stats::na.pass)
 ratio <- function(cell, q, num, den) {
-  x <- agg$ess_per_sec[agg$cell == cell & agg$quantity == q & agg$arm == num]
-  y <- agg$ess_per_sec[agg$cell == cell & agg$quantity == q & agg$arm == den]
+  x <- agg$eff[agg$cell == cell & agg$quantity == q & agg$arm == num]
+  y <- agg$eff[agg$cell == cell & agg$quantity == q & agg$arm == den]
   if (length(x) && length(y) && isTRUE(y > 0)) x / y else NA_real_
 }
 show <- function(title, q, pairs) {
@@ -302,12 +325,12 @@ show <- function(title, q, pairs) {
         "\n", sep = "")
   }
 }
-show("reported intercept (beta_corrected; beta for A and A_rotdense), ESS/sec ratios (P1, P3, P4)", "intercept",
+show("reported intercept (beta_corrected; beta for A and A_rotdense), efficiency ratios (P1, P3, P4)", "intercept",
      list("D/A" = c("D", "A"), "D_rot/D" = c("D_rot", "D"),
           "D_rotall/D" = c("D_rotall", "D"), "E_rotall/E" = c("E_rotall", "E"),
           "E_rall_d/E" = c("E_rotall_dense", "E"), "A_rotd/A" = c("A_rotdense", "A"),
           "A_rotd/E_ra" = c("A_rotdense", "E_rotall")))
-show("reported time coefficient (beta_corrected; beta for A and A_rotdense), ESS/sec ratios (P2)", "time",
+show("reported time coefficient (beta_corrected; beta for A and A_rotdense), efficiency ratios (P2)", "time",
      list("E/A" = c("E", "A"), "E_rot0/E" = c("E_rot0", "E"),
           "E_rotall/E" = c("E_rotall", "E"), "E_rall_d/E" = c("E_rotall_dense", "E"),
           "A_rotd/A" = c("A_rotdense", "A"), "A_rotd/E_ra" = c("A_rotdense", "E_rotall")))

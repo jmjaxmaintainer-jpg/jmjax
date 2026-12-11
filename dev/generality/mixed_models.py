@@ -39,6 +39,21 @@ METRICS per parameter: ESS per draw, ESS per 1000 gradient evaluations
 (leapfrog steps; machine-independent), ESS/sec, R-hat, and the posterior
 mean difference from U in posterior SDs (exactness check).
 
+CHAINS run in parallel, one CPU device each (GEN_CHAIN_METHOD=parallel, the
+default since the JCGS revision, as Stan runs them on 4 cores; "sequential"
+reproduces the submitted Table 2's timing). The wall time of each fit (sec)
+includes JAX compilation, which dominates it for models this small;
+sec_compile estimates it (a 5 + 5-iteration run). The cost of sampling is
+measured per gradient, compilation excluded (us_per_grad: two fits differing
+only in at least GEN_COST_EXTRA = 10000 more draws, raised until the
+difference is 3 s or more), and the warm-up's gradients are
+counted (grads_warmup), so that sampling time = us_per_grad x gradients. Parallel runs write results_<datasets>[_ext]_parallel.csv,
+so the submitted (sequential) files are not overwritten, and the draws of
+every reported parameter to results_<datasets>[_ext][_parallel]_draws_<dataset>.csv,
+so that dev/generality/ess_posterior.R
+can compute posterior::ess_bulk / ess_tail / rhat - the estimators used
+everywhere else in the paper.
+
     python dev/generality/mixed_models.py              # 3 seeds, all arms
     GEN_SEEDS=1 python dev/generality/mixed_models.py  # quick look
     GEN_ARMS=U,R_diag,R python dev/generality/mixed_models.py   # original 3 arms
@@ -147,7 +162,14 @@ def load(name):
     ids = col("id").astype(int)
     uniq = np.unique(ids); sid = np.searchsorted(uniq, ids)
     y = col("y")
-    if name == "orthodont":
+    if name.startswith("lmm"):
+        # simulated LMM (dev/generality/sim_lmm.R): y ~ time * trt + (1 + time | id)
+        t, tr = col("time"), col("trt")
+        X = np.column_stack([np.ones_like(t), t, tr, t * tr])
+        Z = np.column_stack([np.ones_like(t), t])
+        names = ["intercept", "time", "trt", "time:trt"]
+        family = "gaussian"
+    elif name == "orthodont":
         a, m = col("age_c"), col("male")
         X = np.column_stack([np.ones_like(a), a, m, a * m])
         Z = np.column_stack([np.ones_like(a), a])
@@ -202,7 +224,90 @@ def make_model(d, H=None, k=0, centred=False):
     return model
 
 
-def run_arm(d, arm, seed, H, k, warmup, samples, chains):
+# ---- posterior::ess_bulk / ess_tail / rhat, in Python -----------------------
+# The convergence bar has to be checked while the fits run. These follow the
+# R package posterior (Vehtari et al. 2021): chains split in half; bulk ESS on
+# rank-normalized draws; tail ESS from the 5% and 95% quantile indicators;
+# R-hat the larger of the rank-normalized split R-hat of the draws and of
+# their distance from the median. The ESS is posterior's .ess, ported
+# (see _ess). check_ess_port.py compares them with posterior on saved draws.
+def _split_chains(x):                       # [chains, n] -> [2 chains, n // 2]
+    h = x.shape[1] // 2
+    return np.concatenate([x[:, :h], x[:, x.shape[1] - h:]], axis=0)
+
+
+def _z_scale(x):
+    from scipy.stats import rankdata, norm
+    r = rankdata(x.reshape(-1), method="average").reshape(x.shape)
+    return norm.ppf((r - 0.375) / (x.size - 0.75 + 1.0))
+
+
+def _ess(x):
+    """posterior's .ess (Stan's estimator) on draws x [chains, n]: biased
+    autocovariances, Geyer's initial positive and monotone sequences, the
+    improved tail term for antithetic chains and the cap tau >= 1 / log10(S).
+    NumPyro's effective_sample_size lacks the last two, which made rotated
+    fits' super-efficient ESS (more than one per draw) up to 32% higher."""
+    x = np.asarray(x, dtype=float)
+    m, n = x.shape
+    if n < 3 or not np.all(np.isfinite(x)) or np.ptp(x) == 0:
+        return float("nan")
+    xc = x - x.mean(axis=1, keepdims=True)
+    nfft = 1 << int(np.ceil(np.log2(2 * n)))
+    f = np.fft.rfft(xc, nfft, axis=1)
+    acov = np.fft.irfft(f * np.conj(f), nfft, axis=1)[:, :n] / n       # biased, per chain
+    mean_acov = acov.mean(axis=0)
+    mean_var = acov[:, 0].mean() * n / (n - 1)
+    var_plus = mean_var * (n - 1) / n
+    if m > 1:
+        var_plus += np.var(x.mean(axis=1), ddof=1)
+    rho = np.zeros(n)
+    t = 0
+    rho_even = 1.0
+    rho[0] = rho_even
+    rho_odd = 1 - (mean_var - mean_acov[1]) / var_plus
+    rho[1] = rho_odd
+    while t < n - 5 and not np.isnan(rho_even + rho_odd) and rho_even + rho_odd > 0:
+        t += 2
+        rho_even = 1 - (mean_var - mean_acov[t]) / var_plus
+        rho_odd = 1 - (mean_var - mean_acov[t + 1]) / var_plus
+        if rho_even + rho_odd >= 0:
+            rho[t] = rho_even
+            rho[t + 1] = rho_odd
+    max_t = t
+    if rho_even > 0:
+        rho[max_t] = rho_even
+    t = 0
+    while t <= max_t - 4:                      # initial monotone sequence
+        if rho[t + 2] + rho[t + 3] > rho[t] + rho[t + 1]:
+            rho[t + 2] = (rho[t] + rho[t + 1]) / 2
+            rho[t + 3] = rho[t + 2]
+        t += 2
+    S = m * n
+    tau = -1 + 2 * rho[:max_t].sum() + rho[max_t]
+    tau = max(tau, 1 / np.log10(S))
+    return float(S / tau)
+
+
+def _rhat(x):
+    from numpyro.diagnostics import gelman_rubin
+    return float(gelman_rubin(np.asarray(x, dtype=float)))
+
+
+def posterior_diag(x):
+    """(ess_bulk, ess_tail, rhat) of draws x [chains, n], as posterior computes them."""
+    x = np.asarray(x, dtype=float)
+    sx = _split_chains(x)
+    bulk = _ess(_z_scale(sx))
+    q05, q95 = np.quantile(x, [0.05, 0.95])
+    tail = min(_ess(_split_chains((x <= q05).astype(float))),
+               _ess(_split_chains((x <= q95).astype(float))))
+    folded = np.abs(x - np.median(x))
+    rh = max(_rhat(_z_scale(sx)), _rhat(_z_scale(_split_chains(folded))))
+    return bulk, tail, rh
+
+
+def run_arm(d, arm, seed, H, k, warmup, samples, chains, chain_method="parallel"):
     import jax
     from numpyro.infer import MCMC, NUTS
     from numpyro.diagnostics import summary
@@ -211,9 +316,18 @@ def run_arm(d, arm, seed, H, k, warmup, samples, chains):
     dense = [("beta", "U")] if arm == "R" else (True if arm == "U_dense" else False)
     kern = NUTS(model, dense_mass=dense, target_accept_prob=0.8)
     mcmc = MCMC(kern, num_warmup=warmup, num_samples=samples, num_chains=chains,
-                chain_method="sequential", progress_bar=False)
+                chain_method=chain_method, progress_bar=False)
+    # Warm-up and sampling as two calls (the same algorithm and draws), so
+    # the warm-up's leapfrog steps are counted too. sec is the wall time of
+    # the whole fit, JAX compilation included: NumPyro recompiles for every
+    # run with parallel chains, and these models sample in well under a
+    # second, so compilation dominates it. The cost of sampling itself is
+    # measured separately, per gradient (cost_per_gradient below).
     t0 = time.time()
-    mcmc.run(jax.random.PRNGKey(seed), extra_fields=("num_steps", "diverging"))
+    mcmc.warmup(jax.random.PRNGKey(seed), extra_fields=("num_steps",), collect_warmup=True)
+    wsteps = float(np.sum(np.asarray(mcmc.get_extra_fields()["num_steps"])))
+    mcmc.run(mcmc.post_warmup_state.rng_key, extra_fields=("num_steps", "diverging"))
+    jax.block_until_ready(mcmc.get_samples())
     sec = time.time() - t0
     ex = mcmc.get_extra_fields()
     steps = float(np.sum(np.asarray(ex["num_steps"])))
@@ -226,13 +340,16 @@ def run_arm(d, arm, seed, H, k, warmup, samples, chains):
     keep = {k_: v for k_, v in s.items() if k_ in ("beta", "sigma_b", "sigma_e", "L_corr")}
     sm = summary(keep, group_by_chain=True)
     out = []
+    draws = {}                                   # param -> [chains, samples]
     def add(name, key, idx):
         dr = np.asarray(s[key])
         x = dr[(slice(None), slice(None)) + idx]
+        draws[name] = np.asarray(x, dtype=float)
         st = sm[key]
         ess = float(np.asarray(st["n_eff"])[idx]); rh = float(np.asarray(st["r_hat"])[idx])
+        eb, et, rp = posterior_diag(x)
         out.append(dict(param=name, mean=float(x.mean()), sd=float(x.std()),
-                        ess=ess, rhat=rh))
+                        ess=ess, rhat=rh, ess_bulk=eb, ess_tail=et, rhat_post=rp))
     for j, nm in enumerate(d["names"]):
         add(nm, "beta", (j,))
     for j in range(d["Z"].shape[1]):
@@ -246,8 +363,35 @@ def run_arm(d, arm, seed, H, k, warmup, samples, chains):
         r.update(arm=arm, seed=seed, sec=sec, grads=steps, ndiv=ndiv, step_size=eps,
                  steps_per_draw=steps / n,
                  ess_per_draw=r["ess"] / n, ess_per_kgrad=1000 * r["ess"] / steps,
-                 ess_per_sec=r["ess"] / sec)
-    return out
+                 ess_per_sec=r["ess"] / sec, chain_method=chain_method, grads_warmup=wsteps)
+    return out, draws
+
+
+def compile_seconds(d, arm, H, k, chains, chain_method):
+    """Wall time of a 5 + 5-iteration run of the same model: compilation."""
+    res, _ = run_arm(d, arm, 1, H, k, 5, 5, chains, chain_method)
+    return res[0]["sec"]
+
+
+def cost_per_gradient(d, arm, H, k, warmup, samples, chains, chain_method, extra,
+                      target_sec=6.0, max_extra=200000):
+    """Wall-clock microseconds per gradient of one chain (chains running
+    side by side), compilation excluded: two fits that differ only in
+    `extra` more draws (same seed, so the same warm-up and the same first
+    draws); the difference in wall time over the difference in leapfrog
+    steps per chain. Compilation and fixed overheads cancel - up to their
+    run-to-run variation (a few tenths of a second), so `extra` is raised
+    (x4, up to max_extra) until the difference is at least target_sec / 2.
+    Returns (microseconds per gradient, extra draws used)."""
+    r1, _ = run_arm(d, arm, 1, H, k, warmup, samples, chains, chain_method)
+    while True:
+        r2, _ = run_arm(d, arm, 1, H, k, warmup, samples + extra, chains, chain_method)
+        dt = r2[0]["sec"] - r1[0]["sec"]
+        if dt >= target_sec / 2 or extra >= max_extra:
+            break
+        extra = min(4 * extra, max_extra)
+    dg = (r2[0]["grads"] - r1[0]["grads"]) / chains
+    return (1e6 * dt / dg if dg > 0 else float("nan")), extra
 
 
 def main():
@@ -255,14 +399,30 @@ def main():
         import numpyro
     except ImportError:
         sys.exit("numpyro not found: run this with the Python environment jmjax uses")
-    numpyro.enable_x64()
     seeds = int(os.environ.get("GEN_SEEDS", "3"))
     warmup = int(os.environ.get("GEN_WARMUP", "1000"))
     samples = int(os.environ.get("GEN_SAMPLES", "1000"))
     chains = int(os.environ.get("GEN_CHAINS", "4"))
+    chain_method = os.environ.get("GEN_CHAIN_METHOD", "parallel")
+    cost_extra = int(os.environ.get("GEN_COST_EXTRA", "10000"))
+    converge = os.environ.get("GEN_CONVERGE", "0") == "1"
+    max_dbl = int(os.environ.get("GEN_MAX_DOUBLINGS", "4"))
+    save_draws = os.environ.get("GEN_SAVE_DRAWS", "0" if converge else "1") == "1"
+    if chain_method == "parallel":
+        numpyro.set_host_device_count(chains)   # before JAX's backend starts
+    numpyro.enable_x64()
+    import jax
+    print(f"JAX {jax.__version__}, NumPyro {numpyro.__version__}, {jax.local_device_count()} CPU "
+          f"device(s); chains: {chains}, {chain_method}; float64: {jax.config.jax_enable_x64}")
+    draw_rows = []
+    cost_cache = {}
     out_csv = None
     rows = []
     names = os.environ.get("GEN_DATA", "orthodont,toenail").split(",")
+    if names == ["lmm"]:          # every simulated dataset written by sim_lmm.R
+        import glob, re
+        names = sorted((os.path.basename(f)[:-4] for f in glob.glob(os.path.join(HERE, "lmm_v*_r*.csv"))),
+                       key=lambda x: tuple(int(v) for v in re.findall(r"\d+", x)))
     arms = os.environ.get("GEN_ARMS", "U,R_diag,R,U_dense,C").split(",")
     assert "U" in arms, "the unrotated arm U is the reference for every ratio"
     for name in names:
@@ -279,11 +439,46 @@ def main():
         Hr = apply_reflectors(H, np.eye(d["N"]))
         assert np.allclose(Hr.T @ Hr, np.eye(d["N"]), atol=1e-10)
         assert np.allclose(Hr[:, :k] @ (Hr[:, :k].T @ Q), Q, atol=1e-10)
+        comp = {arm: compile_seconds(d, arm, H, k, chains, chain_method) for arm in arms}
+        # The cost per gradient depends on the design, not the replicate: datasets
+        # named <design>_r<r> (dev/generality/sim_lmm.R) share one measurement.
+        dkey = name.split("_r")[0]
+        if dkey not in cost_cache:
+            cost_cache[dkey] = {arm: cost_per_gradient(d, arm, H, k, warmup, samples, chains,
+                                                       chain_method, cost_extra) for arm in arms}
+        cost_x = cost_cache[dkey]
+        cost = {a: v[0] for a, v in cost_x.items()}
+        print("   microseconds per gradient (per chain, compilation excluded; extra draws): " +
+              ", ".join(f"{a} {cost_x[a][0]:.2f} ({cost_x[a][1]})" for a in arms))
         for seed in range(1, seeds + 1):
             for arm in arms:
-                res = run_arm(d, arm, seed, H, k, warmup, samples, chains)
+                # GEN_CONVERGE=1: the protocol of jmjax 0.5.1 - double the draws
+                # (same seed and warm-up) until every reported parameter has
+                # R-hat < 1.01 and bulk and tail ESS > 400 (posterior's estimators).
+                for att in range(max_dbl + 1 if converge else 1):
+                    n_s = samples * 2 ** att
+                    res, dr = run_arm(d, arm, seed, H, k, warmup, n_s, chains, chain_method)
+                    met = all(r["rhat_post"] < 1.01 and r["ess_bulk"] > 400 and r["ess_tail"] > 400
+                              for r in res)
+                    if met or not converge:
+                        break
                 for r in res:
                     r["dataset"] = name
+                    r["sec_compile"] = comp[arm]
+                    r["us_per_grad"] = cost[arm]
+                    r["chains"] = chains
+                    r.update(attempt=att, meets_bar=met, samples_per_chain=n_s)
+                if converge:
+                    print(f"      {arm}: {'bar met' if met else 'bar NOT met'} with {n_s} draws per chain; "
+                          f"min bulk ESS {min(r['ess_bulk'] for r in res):.0f}, "
+                          f"max R-hat {max(r['rhat_post'] for r in res):.4f}")
+                if save_draws:
+                    pn = list(dr)
+                    for c in range(chains):
+                        for i in range(n_s):
+                            draw_rows.append([name, seed, arm, c + 1, i + 1] +
+                                             [float(dr[p_][c, i]) for p_ in pn])
+                    draw_rows.append(("header", name, pn))
                 rows += res
                 i0 = res[0]
                 print(f"   seed {seed} {arm:7s} {i0['sec']:6.1f}s  grads {i0['grads']:9.0f}  "
@@ -291,17 +486,32 @@ def main():
                       f"intercept ESS/draw {i0['ess_per_draw']:.3f}  "
                       f"max R-hat {max(r['rhat'] for r in res):.3f}")
     import csv
-    tag = "_".join(sorted(set(r["dataset"] for r in rows))) or "none"
+    tag = os.environ.get("GEN_TAG") or "_".join(sorted(set(r["dataset"] for r in rows))) or "none"
     ext = "_ext" if ({"U_dense", "C"} & set(arms)) else ""
+    if chain_method == "parallel":
+        ext += "_parallel"
     out_csv = os.path.join(HERE, f"results_{tag}{ext}.csv")
     keys = ["dataset", "seed", "arm", "param", "mean", "sd", "ess", "rhat",
             "ess_per_draw", "ess_per_kgrad", "ess_per_sec", "sec", "grads", "ndiv"]
-    if ext:
+    if ext.startswith("_ext"):
         keys += ["step_size", "steps_per_draw"]
+    keys += ["chain_method", "sec_compile", "grads_warmup", "us_per_grad", "chains",
+             "ess_bulk", "ess_tail", "rhat_post", "attempt", "meets_bar", "samples_per_chain"]
     with open(out_csv, "w", newline="") as fh:
         w = csv.DictWriter(fh, fieldnames=keys); w.writeheader()
         for r in rows:
             w.writerow({k_: r[k_] for k_ in keys})
+    # draws, one file per dataset (the parameters differ between datasets)
+    for name in (sorted(set(r["dataset"] for r in rows)) if save_draws else []):
+        pn = next(h[2] for h in draw_rows if h[0] == "header" and h[1] == name)
+        path = out_csv.replace(".csv", f"_draws_{name}.csv")
+        with open(path, "w", newline="") as fh:
+            w = csv.writer(fh)
+            w.writerow(["dataset", "seed", "arm", "chain", "iter"] + pn)
+            for row in draw_rows:
+                if row[0] == name:
+                    w.writerow(row)
+        print(f"Wrote {path}")
     summarize(rows)
     print(f"\nWrote {out_csv}")
 

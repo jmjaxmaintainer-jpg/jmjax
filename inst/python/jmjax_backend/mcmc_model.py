@@ -1954,12 +1954,26 @@ def fit_nuts(X_long, y_long, n_obs, X_time_surv, X_time_quad,
     run_kwargs = {} if using_hmc_gibbs else {
         "extra_fields": ("num_steps", "diverging")}
 
-    mcmc.run(
-        jax.random.PRNGKey(seed),
-        # Same dict the warm-start self-check above evaluated against.
-        **model_kwargs,
-        **run_kwargs,
-    )
+    # control$count_warmup_steps (0.6.0; off by default): warm-up and
+    # sampling as two calls - the same algorithm and the same draws (as in
+    # the multi-marker path, dev/check_two_call.R) - so the leapfrog steps
+    # and divergences of the warm-up are counted too: gradients per fit,
+    # for ESS per gradient with warm-up included.
+    count_warm = bool(control.get("count_warmup_steps", False)) and not using_hmc_gibbs
+    warm_steps = warm_div = None
+    if count_warm:
+        mcmc.warmup(jax.random.PRNGKey(seed), extra_fields=("num_steps", "diverging"),
+                    collect_warmup=True, **model_kwargs)
+        _xw = mcmc.get_extra_fields(group_by_chain=True)
+        warm_steps = np.asarray(_xw["num_steps"]); warm_div = np.asarray(_xw["diverging"])
+        mcmc.run(mcmc.post_warmup_state.rng_key, **model_kwargs, **run_kwargs)
+    else:
+        mcmc.run(
+            jax.random.PRNGKey(seed),
+            # Same dict the warm-start self-check above evaluated against.
+            **model_kwargs,
+            **run_kwargs,
+        )
     # JAX dispatches computation ASYNCHRONOUSLY - mcmc.run() can return as
     # soon as the computation is dispatched to the device, without
     # waiting for it to actually finish executing. Measuring `elapsed`
@@ -2078,12 +2092,33 @@ def fit_nuts(X_long, y_long, n_obs, X_time_surv, X_time_quad,
     samples_by_chain_for_diag = {k: v for k, v in samples_by_chain.items() if k not in _per_subject_sites}
     diag = numpyro_summary(samples_by_chain_for_diag, group_by_chain=True)
 
-    return _package_result(samples, diag, p, q, n_splines, N_sub, elapsed,
-                            mean_num_steps=mean_num_steps, max_num_steps=max_num_steps,
-                            n_divergences=n_divergences,
-                            divergence_rate=divergence_rate,
-                            warm_start_check=warm_start_check,
-                            orthogonalize_report=orthogonalize_report)
+    res = _package_result(samples, diag, p, q, n_splines, N_sub, elapsed,
+                          mean_num_steps=mean_num_steps, max_num_steps=max_num_steps,
+                          n_divergences=n_divergences,
+                          divergence_rate=divergence_rate,
+                          warm_start_check=warm_start_check,
+                          orthogonalize_report=orthogonalize_report)
+    # Per chain (0.6.0): the adapted step size, the mean leapfrog steps and
+    # mean tree depth of the sampling phase, and divergences - what tells a
+    # smaller step apart from longer trajectories. With count_warmup_steps,
+    # also the gradients (leapfrog steps) and divergences of the warm-up.
+    try:
+        _xc = mcmc.get_extra_fields(group_by_chain=True)
+        _ns = np.asarray(_xc["num_steps"])
+        _ss = np.atleast_1d(np.asarray(mcmc.last_state.adapt_state.step_size)).reshape(-1)
+        res["convergence"]["by_chain"] = {
+            "step_size": [float(v) for v in _ss],
+            "mean_num_steps": [float(v) for v in _ns.mean(axis=1)],
+            "mean_tree_depth": [float(v) for v in np.ceil(np.log2(_ns + 1.0)).mean(axis=1)],
+            "n_divergences": ([int(v) for v in np.asarray(_xc["diverging"]).sum(axis=1)]
+                              if "diverging" in _xc else None)}
+        res["convergence"]["n_grad_sampling"] = int(_ns.sum())
+    except Exception:
+        pass
+    if warm_steps is not None:
+        res["convergence"]["n_grad_warmup"] = int(warm_steps.sum())
+        res["convergence"]["n_div_warmup"] = int(warm_div.sum())
+    return res
 
 
 # Explicit naming per site, matching the MLE backends' convention

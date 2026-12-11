@@ -510,6 +510,14 @@ interface: every option of both approaches is documented here in full.
       \strong{The recommended answer to the covariate-scale gap remains
       user-side standardization of continuous covariates}, which has a
       replicated 4-8x effect.}
+    \item{\code{count_warmup_steps}}{Logical, default \code{FALSE}.
+      Runs warm-up and sampling as two calls (the same algorithm and the
+      same draws) so that \code{fit$convergence$n_grad_warmup} and
+      \code{n_div_warmup} count the warm-up's leapfrog steps and
+      divergences, for ESS per gradient with warm-up included.
+      Every MCMC fit also reports \code{fit$convergence$by_chain}: the
+      adapted step size, mean leapfrog steps, mean tree depth and
+      divergences of each chain, and \code{n_grad_sampling}.}
     \item{\code{dense_mass}}{Logical, default \code{FALSE}. A
       \emph{global} dense mass matrix over every continuous parameter,
       including the (potentially large, per-subject) random effects.

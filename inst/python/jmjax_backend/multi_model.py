@@ -1040,6 +1040,8 @@ def fit_nuts_multi(y, X, Z, subj, marker, XS, ZS, XQ, ZQ, T_surv, event,
         ss = np.atleast_1d(np.asarray(mcmc.last_state.adapt_state.step_size))
         by_chain = {"n_divergences": [int(v) for v in np.asarray(xc["diverging"]).sum(axis=1)],
                     "mean_num_steps": [float(v) for v in np.asarray(xc["num_steps"]).mean(axis=1)],
+                    "mean_tree_depth": [float(v) for v in
+                                        np.ceil(np.log2(np.asarray(xc["num_steps"]) + 1.0)).mean(axis=1)],
                     "step_size": [float(v) for v in ss.reshape(-1)]}
     except Exception:
         pass

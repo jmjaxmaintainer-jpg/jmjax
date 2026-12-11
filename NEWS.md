@@ -1,4 +1,4 @@
-# jmjax 0.6.0 (development)
+# jmjax 0.6.0
 
 ## New features
 
@@ -11,6 +11,13 @@
   conditional survival follows as for a fitted subject. Checked against
   the fit itself: a censored subject entered under a new id reproduces its
   in-sample predictions.
+
+* Single-marker MCMC fits report `fit$convergence$by_chain` (adapted step
+  size, mean leapfrog steps, mean tree depth and divergences per chain) and
+  `n_grad_sampling`; `control$count_warmup_steps = TRUE` also counts the
+  warm-up's gradients and divergences (`n_grad_warmup`, `n_div_warmup`),
+  with the same draws. Multi-marker fits already reported these, and now
+  give the mean tree depth per chain too.
 
 ## Changes in behaviour
 

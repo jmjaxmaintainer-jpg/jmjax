@@ -157,3 +157,30 @@ test_that("rotate_absorbable is exact for q = 1 (random intercept only)", {
     expect_gt(fit_r$se[[pname]], fit_a$se[[pname]] / 1.5)
   }
 })
+
+test_that("count_warmup_steps (single marker): same draws, warm-up gradients and per-chain diagnostics", {
+  skip_if_no_backend()
+
+  sim <- simulate_joint_data_re2(n = 60, seed = 23)
+  common <- list(
+    long_formula = y ~ time,
+    surv_formula = survival::Surv(time, event) ~ 1,
+    data_long = sim$data_long, data_surv = sim$data_surv,
+    id_var = "id", time_var = "time",
+    method = "spline-PH-mcmc", random_effects = "intercept_slope"
+  )
+  ctrl <- list(num_warmup = 30, num_samples = 20, num_chains = 2, seed = 5,
+               progress_bar = FALSE)
+  f1 <- do.call(jm_fit, c(common, list(control = ctrl)))
+  f2 <- do.call(jm_fit, c(common, list(control = c(ctrl, list(count_warmup_steps = TRUE)))))
+  # warm-up and sampling as two calls: the same algorithm, the same draws
+  expect_identical(unlist(f2$posterior_samples$beta), unlist(f1$posterior_samples$beta))
+  expect_identical(unlist(f2$posterior_samples$alpha), unlist(f1$posterior_samples$alpha))
+  cv <- f2$convergence
+  expect_true(cv$n_grad_warmup >= 30 * 2)
+  expect_true(cv$n_grad_sampling >= 20 * 2)
+  expect_length(cv$by_chain$step_size, 2L)
+  expect_length(cv$by_chain$mean_tree_depth, 2L)
+  expect_null(f1$convergence$n_grad_warmup)
+  expect_equal(f1$convergence$by_chain$step_size, cv$by_chain$step_size)
+})

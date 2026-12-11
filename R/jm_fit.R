@@ -470,6 +470,14 @@
 #'       \strong{The recommended answer to the covariate-scale gap remains
 #'       user-side standardization of continuous covariates}, which has a
 #'       replicated 4-8x effect.}
+#'     \item{\code{count_warmup_steps}}{Logical, default \code{FALSE}.
+#'       Runs warm-up and sampling as two calls (the same algorithm and the
+#'       same draws) so that \code{fit$convergence$n_grad_warmup} and
+#'       \code{n_div_warmup} count the warm-up's leapfrog steps and
+#'       divergences, for ESS per gradient with warm-up included.
+#'       Every MCMC fit also reports \code{fit$convergence$by_chain}: the
+#'       adapted step size, mean leapfrog steps, mean tree depth and
+#'       divergences of each chain, and \code{n_grad_sampling}.}
 #'     \item{\code{dense_mass}}{Logical, default \code{FALSE}. A
 #'       \emph{global} dense mass matrix over every continuous parameter,
 #'       including the (potentially large, per-subject) random effects.
@@ -822,7 +830,9 @@
 #' data("pbc2", "pbc2.id", package = "JM")
 #' pbc2$log_bili <- log(pbc2$serBilir)
 #'
+#' \donttest{
 #' # Maximum likelihood with a Weibull baseline hazard: a quick first look
+#' # (about 7 s, most of it JAX compiling the model on first use)
 #' fit_w <- jm_fit(log_bili ~ year, survival::Surv(years, status2) ~ drug,
 #'                 data_long = pbc2, data_surv = pbc2.id,
 #'                 id_var = "id", time_var = "year",
@@ -831,7 +841,6 @@
 #' confint(fit_w, "alpha")
 #' AIC(fit_w)
 #'
-#' \donttest{
 #' # Bayesian (NUTS) with a spline baseline hazard and a correlated random
 #' # intercept and slope
 #' fit_s <- jm_fit(log_bili ~ year, survival::Surv(years, status2) ~ drug,
