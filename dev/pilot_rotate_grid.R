@@ -310,6 +310,11 @@ if (nrow(bad_fit)) {
               length(unique(paste(bad_fit$cell, bad_fit$seed)))))
 }
 
+if (!nrow(R)) {
+  cat("\nNo (cell, seed) pair passed the R-hat gate - no ratios to summarise.\n")
+  quit(save = "no", status = 0)
+}
+
 METRIC <- Sys.getenv("ROT_METRIC", "grad")      # summary ratios per gradient (default) or per second
 R$eff <- if (identical(METRIC, "sec")) R$ess_per_sec else R$ess_per_kgrad
 cat(sprintf("\nRatios below: ESS per %s\n", if (identical(METRIC, "sec")) "second" else "gradient"))

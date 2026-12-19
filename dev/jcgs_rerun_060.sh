@@ -48,7 +48,8 @@ SMOKE="${SMOKE:-0}"
 mkdir -p "$OUT/logs"
 ALL="theory,core,q1,stress,q1long,converge,calib,alphabias,realdata,q1real,alphainfo,figures"
 STEPS="${STEPS:-$ALL}"
-export JMJAX_NUM_DEVICES="${JMJAX_NUM_DEVICES:-4}"
+# 4 CPU devices for every fit, as in the paper (4 chains on 4 cores), whatever the shell has
+export JMJAX_NUM_DEVICES="${JCGS_DEVICES:-4}"
 CAF=""; command -v caffeinate >/dev/null && CAF="caffeinate -i"
 
 # ---- provenance ---------------------------------------------------------------
@@ -107,14 +108,15 @@ if [ "$SMOKE" = "1" ]; then
   CAB="CAB_WARMUP=60 CAB_SAMPLES=60"; CAB_R1=2; CAB_R2=2
   REAL="REAL_WARMUP=60 REAL_SAMPLES=60 REAL_SEEDS=1 REAL_JB_ITER=600 REAL_JB_BURN=200"
   CESS="CESS_WARMUP=60 CESS_SAMPLES=60 CESS_SEEDS=1 CESS_JB_ITER=600 CESS_JB_BURN=200"
-  Q1R="Q1_WARMUP=60 Q1_SAMPLES=60 Q1_SEEDS=1"; AMI="AMI_WARMUP=60 AMI_SAMPLES=100"
+  Q1R="Q1_WARMUP=60 Q1_SAMPLES=60 Q1_SEEDS=1"; AMI="AMI_WARMUP=60 AMI_SAMPLES=400"
+  PAIR="PAIR_RHAT=100"   # smoke fits are far too short for the R-hat gate
 else
   ROT=""; ROT_SEEDS_MAIN=3
   LONG=""; LONG_SEEDS=3; LONG_M1=1,2,4; LONG_M2=8,16,32
   CONV=""; CONV_D=""
   CAL="CAL_REPS=200"
   CAB=""; CAB_R1=20; CAB_R2=50
-  REAL="REAL_SEEDS=3"; CESS="CESS_SEEDS=3"; Q1R="Q1_SEEDS=2"; AMI=""
+  REAL="REAL_SEEDS=3"; CESS="CESS_SEEDS=3"; Q1R="Q1_SEEDS=2"; AMI=""; PAIR=""
 fi
 
 # ---- steps ----------------------------------------------------------------------
@@ -147,9 +149,10 @@ step_converge() {
   env $CONV $CONV_D JR_OUTDIR="$OUT/converge" $CAF Rscript dev/jcgs_rev_converge.R
 }
 step_calib() {
+  # the script exits 1 when no replicate passes its R-hat gate (always, in a smoke run)
   env $CAL CAL_DESIGNS=linear CAL_ARMS=A,A_rotdense CAL_OUT="$OUT/calibration_results.csv" \
-    $CAF Rscript dev/study_calibration.R
-  CAL_OUT="$OUT/calibration_results.csv" PAIR_MD="$OUT/calibration_paired.md" \
+    $CAF Rscript dev/study_calibration.R || [ "$SMOKE" = "1" ]
+  env $PAIR CAL_OUT="$OUT/calibration_results.csv" PAIR_MD="$OUT/calibration_paired.md" \
     Rscript dev/calibration_paired.R
 }
 step_alphabias() {

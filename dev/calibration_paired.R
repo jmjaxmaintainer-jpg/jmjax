@@ -22,7 +22,7 @@ OUT    <- Sys.getenv("CAL_OUT", "dev/calibration_results_rotall.csv")
 ARMS   <- strsplit(Sys.getenv("PAIR_ARMS", "A,A_rotdense"), ",")[[1]]
 DESIGN <- Sys.getenv("PAIR_DESIGN", "linear")
 MD     <- Sys.getenv("PAIR_MD", "")
-RHAT_MAX <- 1.05
+RHAT_MAX <- as.numeric(Sys.getenv("PAIR_RHAT", "1.05"))   # the R-hat gate of study_calibration.R
 stopifnot(length(ARMS) == 2L)
 
 R <- utils::read.csv(OUT, stringsAsFactors = FALSE)
@@ -34,6 +34,7 @@ both <- intersect(ok$rep[ok$arm == ARMS[1]], ok$rep[ok$arm == ARMS[2]])
 cat(sprintf("%s: design %s, arms %s vs %s; %d replicates with both arms passing R-hat <= %.2f (of %d)\n\n",
             basename(OUT), DESIGN, ARMS[1], ARMS[2], length(both), RHAT_MAX,
             length(unique(R$rep))))
+if (!length(both)) { cat("No replicate passed the gate in both arms - nothing to pair.\n"); quit(save = "no", status = 0) }
 R <- R[R$rep %in% both, ]
 params <- intersect(c("beta_0", "beta_slope", "alpha", "sigma_b0"), unique(R$param))
 
