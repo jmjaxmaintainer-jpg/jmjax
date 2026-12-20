@@ -23,6 +23,10 @@ cropping or scaling: 6.4 in (the text width) for figures 1 and 2, 4.5 in for
 figure 3 (S1 in the supplement). Each PNG also has a grayscale twin
 (*_gray.png) for checking the black-and-white reading. Inputs for figure 2
 can be pointed at the rerun's results with FIG2_CORE, FIG2_STRESS and FIG2_Q1.
+FIG2_CONVERGE=<converge/fits.csv> takes the core-grid points from the runs to
+convergence instead, and FIG2_Q1LONG=<study_q1_longrun.csv> the q = 1 points
+from the runs where both arms met the criterion (FIG2_Q1 then only supplies
+the mean visits per subject).
 Needs Matplotlib 3.7 or later (legends outside a constrained layout).
 """
 import csv
@@ -187,6 +191,77 @@ def _paired(path, qty, metric="grad", arm_a="A", arm_r="A_rotdense", sigma0=0.8)
     return out
 
 
+def _paired_converge(path, qty, metric="grad", sigma0=0.8, sigma_e=0.3):
+    """Core grid from dev/jcgs_rev_converge.R's fits.csv (runs to convergence):
+    per seed, the last attempt of arms A and R (the one that met the bar);
+    ESS per 1000 gradients of warm-up and sampling, or per second of the whole
+    fit (compilation included, as in Table 1's per-second columns)."""
+    col = {"intercept": "ess_intercept", "time": "ess_time"}[qty]
+    last = {}
+    for r in csv.DictReader(open(path)):
+        if r["part"] != "core" or r["arm"] not in ("A", "R"):
+            continue
+        k = (r["design"], r["seed"], r["arm"])
+        if k not in last or int(r["attempt"]) > int(last[k]["attempt"]):
+            last[k] = r
+    def eff(r):
+        e = float(r[col])
+        if metric == "grad":
+            return 1000 * e / (float(r["n_grad_warmup"]) + float(r["n_grad_sampling"]))
+        return e / float(r["sec"])
+    cells = defaultdict(list)
+    for (d, s, a), r in last.items():
+        if a != "A" or (d, s, "R") not in last:
+            continue
+        b = last[(d, s, "R")]
+        if r["meets_bar"] != "TRUE" or b["meets_bar"] != "TRUE":
+            continue
+        cells[d].append((float(r["mean_visits"]) * sigma0 ** 2 / sigma_e ** 2, eff(b) / eff(r)))
+    return [(c, np.mean([x[0] for x in v]), float(np.median([x[1] for x in v])), np.array([x[1] for x in v]))
+            for c, v in sorted(cells.items())]
+
+
+def _paired_q1long(path, qty, metric="grad", visits_from=None, sigma0=0.8):
+    """q = 1 from dev/study_q1_longrun.R: per cell and seed, each arm's FIRST
+    run length that met the convergence criterion; only seeds where both arms
+    met it. Mean visits per subject from the standard-length q = 1 grid
+    (same simulator and data seeds), via visits_from."""
+    # The two arms converge at very different run lengths (rotated x1 =
+    # 1,000 draws per chain, unrotated x16-x32), and both pay the same 500
+    # warm-up iterations; counting warm-up would charge the short run a far
+    # larger share. So efficiency here is per SAMPLING gradient (draws x mean
+    # leapfrog steps), and per second of sampling (time scaled by the
+    # sampling share of the gradients).
+    def eff(r):
+        g_s = float(r["n_draws"]) * float(r["mean_num_steps"])
+        e = float(r["ess"])
+        if metric == "grad":
+            return 1000 * e / g_s
+        return e / (float(r["sec"]) * g_s / float(r["grads"]))
+    rows = [r for r in csv.DictReader(open(path)) if r["quantity"] == qty]
+    first = {}
+    for r in rows:
+        if r["converged"] != "TRUE":
+            continue
+        k = (r["cell"], r["seed"], r["arm"])
+        if k not in first or int(r["mult"]) < int(first[k]["mult"]):
+            first[k] = r
+    vis = defaultdict(list)
+    if visits_from and os.path.exists(visits_from):
+        for r in csv.DictReader(open(visits_from)):
+            v, n = r["cell"].split("_se")[0], r["cell"].split("_n")[-1]
+            if float(r["sigma_e"]) == 0.3:
+                vis[f"{v}_n{n}"].append(float(r["mean_visits"]))
+    cells = defaultdict(list)
+    for (c, s, a), r in first.items():
+        if a != "A" or (c, s, "A_rotdense") not in first:
+            continue
+        info = np.mean(vis[c]) * sigma0 ** 2 / 0.3 ** 2 if vis[c] else float("nan")
+        cells[c].append((info, eff(first[(c, s, "A_rotdense")]) / eff(r)))
+    return [(c, np.mean([x[0] for x in v]), float(np.median([x[1] for x in v])), np.array([x[1] for x in v]))
+            for c, v in sorted(cells.items())]
+
+
 def fig2(metric="grad", name="fig2_gain"):
     """Figure 2 (metric 'grad': ESS per gradient, the method) and its
     supplement twin (metric 'sec': ESS per second, method and engine)."""
@@ -202,7 +277,12 @@ def fig2(metric="grad", name="fig2_gain"):
     for ax, qty, title in ((axes[0], "intercept", "(a) intercept"), (axes[1], "time", "(b) time slope")):
         for lab, (path, col, mk) in src.items():
             try:
-                cells = _paired(path, qty, metric)
+                if lab.startswith("core") and os.environ.get("FIG2_CONVERGE"):
+                    cells = _paired_converge(os.environ["FIG2_CONVERGE"], qty, metric)
+                elif "q = 1" in lab and os.environ.get("FIG2_Q1LONG"):
+                    cells = _paired_q1long(os.environ["FIG2_Q1LONG"], qty, metric, visits_from=path)
+                else:
+                    cells = _paired(path, qty, metric)
             except KeyError as e:
                 print(f"  skipped: {e}")
                 plt.close(fig)

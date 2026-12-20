@@ -33,7 +33,13 @@
 #   realdata   Table 3 (A, R, JMbayes2) and Table 4 (one ESS estimator) ~20 min
 #   q1real     Section S5 q = 1 on aids and pbc2                        ~5 min
 #   alphainfo  Supplement S2 / Figure S1 R^2 and measured alpha ESS     ~10 min
-#   figures    Figures 1, 2 (per gradient), S1 and the per-second twin  ~1 min
+#   sec2       Section 2's pbc2 example (correlations and ESS)          ~1 min
+#   summaries  standard-length grid summaries with every arm, as medians
+#              of paired per-seed ratios (no fitting)                   ~1 min
+#   figures    Figures 1, 2 (per gradient), S1 and the per-second twin. Figure
+#              2: core points from the runs to convergence, q = 1 points from
+#              the q = 1 runs where both arms converged, stress points from the
+#              standard-length stress grid                              ~1 min
 # Table 2, the practical baselines and the information gradient do not use
 # jmjax; they were run this week from the same scripts (dev/generality/,
 # dev/jcgs_rev_baselines.R) and are not repeated here unless STEPS names
@@ -46,7 +52,7 @@ OUT="${OUT:-$HOME/Documents/R/jmjax_results/jcgs_060}"
 SMOKE="${SMOKE:-0}"
 [ "$SMOKE" = "1" ] && OUT="${OUT}_smoke"
 mkdir -p "$OUT/logs"
-ALL="theory,core,q1,stress,q1long,converge,calib,alphabias,realdata,q1real,alphainfo,figures"
+ALL="theory,core,q1,stress,q1long,converge,calib,alphabias,realdata,q1real,alphainfo,sec2,summaries,figures"
 STEPS="${STEPS:-$ALL}"
 # 4 CPU devices for every fit, as in the paper (4 chains on 4 cores), whatever the shell has
 export JMJAX_NUM_DEVICES="${JCGS_DEVICES:-4}"
@@ -172,10 +178,23 @@ step_q1real() {
 step_alphainfo() {
   env $AMI REAL_OUTDIR="$OUT" AMI_JCSV="$OUT/common_ess.csv" $CAF Rscript dev/alpha_missing_information.R
 }
+step_sec2() {
+  SEC2_OUT="$OUT/sec2_pbc2_example.txt" $CAF Rscript dev/jcgs_sec2_pbc2.R
+}
+step_summaries() {
+  ROT_SUMMARY_ONLY=1 ROT_GRID=core ROT_OUT="$OUT/pilot_rotate_grid.csv" Rscript dev/pilot_rotate_grid.R \
+    > "$OUT/summary_core_grid.txt"
+  ROT_SUMMARY_ONLY=1 ROT_GRID=q1 ROT_OUT="$OUT/pilot_rotate_q1.csv" Rscript dev/pilot_rotate_grid.R \
+    > "$OUT/summary_q1_grid.txt"
+  ROT_SUMMARY_ONLY=1 ROT_GRID=stress ROT_OUT="$OUT/pilot_rotate_stress.csv" Rscript dev/pilot_rotate_grid.R \
+    > "$OUT/summary_stress_grid.txt"
+  python dev/generality/table2_paper.py > "$OUT/table2_paper.md"
+}
 step_figures() {
   mkdir -p "$OUT/figures"
   FIG2_CORE="$OUT/pilot_rotate_grid.csv" FIG2_STRESS="$OUT/pilot_rotate_stress.csv" \
-  FIG2_Q1="$OUT/pilot_rotate_q1.csv" FIG3_ALPHA="$OUT/alpha_missing_information.csv" \
+  FIG2_Q1="$OUT/pilot_rotate_q1.csv" FIG2_CONVERGE="$OUT/converge/fits.csv" \
+  FIG2_Q1LONG="$OUT/study_q1_longrun.csv" FIG3_ALPHA="$OUT/alpha_missing_information.csv" \
   FIG_OUTDIR="$OUT/figures" python dev/figures/make_figures.py
 }
 step_generality() {
@@ -186,7 +205,7 @@ step_generality() {
   JR_OUTDIR="$OUT/baselines" Rscript dev/generality/table2_paired.R
 }
 
-for s in theory core q1 stress q1long converge calib alphabias realdata q1real alphainfo figures generality; do
+for s in theory core q1 stress q1long converge calib alphabias realdata q1real alphainfo sec2 summaries figures generality; do
   run_step "$s" "step_$s"
 done
 echo "== $(date '+%H:%M') finished. Results: $OUT"

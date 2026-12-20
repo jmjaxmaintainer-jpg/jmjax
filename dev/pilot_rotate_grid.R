@@ -270,6 +270,10 @@ is_done <- function(cell, arm, seed) !is.null(done) &&
 # it reached - ratios need matched arms, not a complete grid.
 jobs <- expand.grid(arm = ARMS, seed = seq_len(SEEDS), i = seq_len(nrow(cells)),
                     stringsAsFactors = FALSE)
+# ROT_SUMMARY_ONLY=1: fit nothing; summarise every arm already in ROT_OUT
+# (e.g. the D arms, run on seed 1 only, together with A).
+SUMMARY_ONLY <- nzchar(Sys.getenv("ROT_SUMMARY_ONLY"))
+if (SUMMARY_ONLY) jobs <- jobs[0, , drop = FALSE]
 cat(sprintf("rotation grid: %d cells x %d arms x %d seeds = %d fits (%s grid) -> %s\n",
             nrow(cells), length(ARMS), SEEDS, nrow(jobs), GRID, OUT))
 for (r in seq_len(nrow(jobs))) {
@@ -293,6 +297,7 @@ for (r in seq_len(nrow(jobs))) {
 # ---- summary ----------------------------------------------------------------
 if (!file.exists(OUT)) stop("no results in ", OUT, " - every fit failed?", call. = FALSE)
 R <- utils::read.csv(OUT, stringsAsFactors = FALSE)
+if (SUMMARY_ONLY) ARMS <- union(ARMS, unique(R$arm))
 R <- R[R$arm %in% ARMS & R$cell %in% cells$cell, , drop = FALSE]
 # PAIRED gate: a fit fails if its population R-hat OR the reported
 # estimand's own R-hat exceeds 1.05; a failing fit removes that
@@ -317,14 +322,20 @@ if (!nrow(R)) {
 
 METRIC <- Sys.getenv("ROT_METRIC", "grad")      # summary ratios per gradient (default) or per second
 R$eff <- if (identical(METRIC, "sec")) R$ess_per_sec else R$ess_per_kgrad
-cat(sprintf("\nRatios below: ESS per %s\n", if (identical(METRIC, "sec")) "second" else "gradient"))
+cat(sprintf("\nRatios below: ESS per %s; median over seeds of the paired per-seed ratio\n",
+            if (identical(METRIC, "sec")) "second" else "gradient"))
 agg <- stats::aggregate(cbind(eff, ess_per_sec, sec, mean_num_steps) ~ cell + arm + quantity,
                         data = R, FUN = function(x) mean(x, na.rm = TRUE),
                         na.action = stats::na.pass)
+# The paper's convention: the median over seeds of the PAIRED per-seed ratio
+# (same cell, same simulated data, same seed). Until 20 Dec 2026 this was the
+# ratio of the arms' mean efficiencies, which the paper does not use.
 ratio <- function(cell, q, num, den) {
-  x <- agg$eff[agg$cell == cell & agg$quantity == q & agg$arm == num]
-  y <- agg$eff[agg$cell == cell & agg$quantity == q & agg$arm == den]
-  if (length(x) && length(y) && isTRUE(y > 0)) x / y else NA_real_
+  x <- R[R$cell == cell & R$quantity == q & R$arm == num, c("seed", "eff")]
+  y <- R[R$cell == cell & R$quantity == q & R$arm == den, c("seed", "eff")]
+  m <- merge(x, y, by = "seed")
+  m <- m[is.finite(m$eff.x) & is.finite(m$eff.y) & m$eff.y > 0, , drop = FALSE]
+  if (nrow(m)) stats::median(m$eff.x / m$eff.y) else NA_real_
 }
 show <- function(title, q, pairs) {
   cat("\n", title, "\n", sep = "")
