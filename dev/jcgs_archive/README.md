@@ -54,6 +54,10 @@ SMOKE=1 bash dev/jcgs_rerun_060.sh     # tiny version of every step, ~45 min
 bash dev/jcgs_rerun_060.sh             # the article's runs, ~22 h on the machine below
 ```
 
+The driver keeps a Mac awake while it runs (`caffeinate`), but not with the
+lid closed; a machine that sleeps mid-run only makes the run longer, not the
+results different.
+
 Results go to `~/Documents/R/jmjax_results/jcgs_060` (set `OUT=` to change
 it). Every step can be restarted: finished fits and finished steps are
 skipped. `STEPS=core,q1` runs chosen steps only; the step names are listed in

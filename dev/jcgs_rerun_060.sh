@@ -46,6 +46,11 @@
 # 'generality' (~4 h; needs brms, rstanarm, rstan and a working toolchain).
 # ==============================================================================
 set -uo pipefail
+# keep the Mac awake for the whole run, including between steps (caffeinate
+# cannot stop sleep when the lid is closed: keep it open)
+if command -v caffeinate >/dev/null 2>&1 && [ -z "${JCGS_AWAKE:-}" ]; then
+  JCGS_AWAKE=1 exec caffeinate -i bash "$0" "$@"
+fi
 cd "$(dirname "$0")/.."            # the jmjax folder
 
 OUT="${OUT:-$HOME/Documents/R/jmjax_results/jcgs_060}"

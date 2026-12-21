@@ -16,6 +16,11 @@
 # brms/rstanarm are not installed: the steps that need them are not smoke-run.
 # ==============================================================================
 set -euo pipefail
+# keep the Mac awake for the whole run, including between steps (caffeinate
+# cannot stop sleep when the lid is closed: keep it open)
+if command -v caffeinate >/dev/null 2>&1 && [ -z "${JCGS_AWAKE:-}" ]; then
+  JCGS_AWAKE=1 exec caffeinate -i bash "$0" "$@"
+fi
 ZIP="$(cd "$(dirname "$1")" && pwd)/$(basename "$1")"
 W="${2:-$(mktemp -d -t jcgs_archive_test)}"
 mkdir -p "$W"; cd "$W"
