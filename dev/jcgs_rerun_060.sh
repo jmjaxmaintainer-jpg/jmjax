@@ -61,9 +61,16 @@ CAF=""; command -v caffeinate >/dev/null && CAF="caffeinate -i"
 # ---- provenance ---------------------------------------------------------------
 # The package must be exactly the v0.6.0 release; dev/ (these scripts) may be
 # newer. Checked: the package sources against the tag, and the installed version.
-COMMIT=$(git rev-parse --short HEAD)
-PKGDIFF=$(git diff --name-only v0.6.0 -- R inst src DESCRIPTION NAMESPACE 2>/dev/null | wc -l | tr -d ' ')
-DEVDIFF=$(git status --porcelain --untracked-files=no -- dev | wc -l | tr -d ' ')
+if git rev-parse --git-dir >/dev/null 2>&1; then
+  COMMIT=$(git rev-parse --short HEAD)
+  PKGDIFF=$(git diff --name-only v0.6.0 -- R inst src DESCRIPTION NAMESPACE 2>/dev/null | wc -l | tr -d ' ')
+  DEVDIFF=$(git status --porcelain --untracked-files=no -- dev | wc -l | tr -d ' ')
+else
+  # unpacked from the JCGS code archive: no git; make_archive.sh checked the
+  # package code against v0.6.0 when it built the archive, and recorded the commit
+  COMMIT="$(cat ARCHIVE_COMMIT 2>/dev/null || echo unknown) (code archive)"
+  PKGDIFF=0; DEVDIFF=0
+fi
 INSTALLED=$(Rscript -e 'cat(as.character(packageVersion("jmjax")))' 2>/dev/null)
 {
   echo "== $(date '+%Y-%m-%d %H:%M') jcgs_rerun_060.sh  STEPS=$STEPS  SMOKE=$SMOKE"
