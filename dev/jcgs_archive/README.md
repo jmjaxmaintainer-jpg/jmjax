@@ -22,12 +22,22 @@ in Hierarchical and Joint Models" and its supplement.
    `survival`, `nlme`, `JMbayes2`, `posterior`; for Table 2's baselines and
    Section S10 also `brms`, `rstanarm`, `rstan` and a C++ toolchain.
 2. Install jmjax from this folder: `R CMD INSTALL jmjax`.
-3. In R, run `jmjax::jmjax_setup()` once. It creates the Python virtualenv
-   `r-jmjax` with the pinned versions jax 0.4.30, jaxlib 0.4.30, numpyro 0.15.0,
-   numpy 1.26.4 and scipy 1.13.0.
-4. For the Python scripts (figures, Table 2), add matplotlib to that
-   environment: `~/.virtualenvs/r-jmjax/bin/python -m pip install
-   "matplotlib==3.9.4" "numpy==1.26.4"`, and run them with that Python.
+3. Create the Python environment with the pinned versions the runs used
+   (Python 3.9 or later):
+   ```
+   python3 -m venv ~/.virtualenvs/r-jmjax
+   ~/.virtualenvs/r-jmjax/bin/python -m pip install --upgrade pip
+   ~/.virtualenvs/r-jmjax/bin/python -m pip install --no-compile -r jmjax/dev/jcgs_archive/requirements.txt
+   ```
+   These are the pins of jmjax 0.6.0's `jmjax::jmjax_setup()` (jax 0.4.30,
+   jaxlib 0.4.30, numpyro 0.15.0, numpy 1.26.4, scipy 1.13.0 and the ODE
+   packages) plus matplotlib 3.9.4 for the figures. `--no-compile` matters:
+   jax 0.4.30 ships one GPU-only file in Python 3.10 syntax, and with Python
+   3.9 and a recent pip, byte-compiling it at install time can make pip fail.
+   (`jmjax_setup()` would create the same environment but compiles; it fails
+   that way when run from a script with Python 3.9.)
+4. In R, run `jmjax::jmjax_setup()` once: it finds the environment and
+   activates it. `jmjax::jmjax_available()` should then return `TRUE`.
 
 **macOS note.** If Stan models fail to link with `unknown architecture
 arm64e.x1` (Command Line Tools whose linker is older than the newest macOS SDK

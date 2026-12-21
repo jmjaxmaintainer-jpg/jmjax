@@ -1,0 +1,16 @@
+# Python environment of the JCGS runs (the pins of jmjax 0.6.0's jmjax_setup(),
+# plus matplotlib for the figures). Install with:
+#   python3 -m venv ~/.virtualenvs/r-jmjax
+#   ~/.virtualenvs/r-jmjax/bin/python -m pip install --no-compile -r requirements.txt
+numpy==1.26.4
+scipy==1.13.0
+jax==0.4.30
+jaxlib==0.4.30
+numpyro==0.15.0
+diffrax==0.6.1
+equinox==0.11.10
+lineax==0.0.7
+optimistix==0.0.10
+jaxtyping==0.2.36
+typeguard==2.13.3
+matplotlib==3.9.4

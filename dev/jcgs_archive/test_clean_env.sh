@@ -28,9 +28,17 @@ echo "== workdir $W"
 Rscript -e 'install.packages(c("reticulate","survival","nlme","JMbayes2","posterior"),
   lib = Sys.getenv("R_LIBS_USER"), repos = "https://cloud.r-project.org")'
 R CMD INSTALL -l "$R_LIBS_USER" "$A/jmjax"
-Rscript -e 'jmjax::jmjax_setup()'
+# The Python environment, created as the README's setup step 3 says: the
+# pinned versions installed with --no-compile (jax 0.4.30 ships one GPU-only
+# file in Python 3.10 syntax; with Python 3.9 and a recent pip, byte-compiling
+# it at install time can crash pip). jmjax_setup() then finds the environment
+# and only activates it.
+PYBASE="${PYBASE:-$(command -v python3)}"
+"$PYBASE" -m venv "$WORKON_HOME/r-jmjax"
 PY="$WORKON_HOME/r-jmjax/bin/python"
-"$PY" -m pip install -q "matplotlib==3.9.4" "numpy==1.26.4"
+"$PY" -m pip install -q --upgrade pip
+"$PY" -m pip install -q --no-compile -r "$A/jmjax/dev/jcgs_archive/requirements.txt"
+Rscript -e 'jmjax::jmjax_setup(); stopifnot(jmjax::jmjax_available()); cat("backend OK\n")'
 export PATH="$WORKON_HOME/r-jmjax/bin:$PATH"
 export RETICULATE_PYTHON="$PY"
 
