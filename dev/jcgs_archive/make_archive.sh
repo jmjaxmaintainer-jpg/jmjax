@@ -38,7 +38,9 @@ git archive --prefix="jmjax/" HEAD | tar -x -C "$STAGE"
 echo "$COMMIT" > "$STAGE/jmjax/ARCHIVE_COMMIT"
 # results: the rerun folder (without its preview files and stamps) and the
 # non-jmjax runs
-rsync -a --exclude '.done_*' --exclude '_preview_*' "$RES/jcgs_060/" "$STAGE/results/"
+# (also without the working notes exchanged between the package and paper chats)
+rsync -a --exclude '.done_*' --exclude '_preview_*' --exclude 'jcgs_*note*.md' \
+  "$RES/jcgs_060/" "$STAGE/results/"
 rsync -a "$RES/jcgs_rev/" "$STAGE/results/jcgs_rev/"
 sed -e "s/@COMMIT@/$COMMIT/" -e "s/@DATE@/$(date +%Y-%m-%d)/" \
   dev/jcgs_archive/README.md > "$STAGE/README.md"
