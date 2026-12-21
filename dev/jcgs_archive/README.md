@@ -85,7 +85,7 @@ without an S are in the article, with an S in the supplement.
 | Table 1 (core grid, runs to convergence) | `dev/jcgs_rev_converge.R` | `converge/` (`fits.csv`, `params.csv`, `tables.md`) |
 | Figure 2; Figure S2 (per second) | `dev/figures/make_figures.py` from `converge/fits.csv`, `pilot_rotate_stress.csv`, `study_q1_longrun.csv` (mean visits from `pilot_rotate_q1.csv`) | `figures/fig2_gain.*`, `figures/figS_gain_sec.*` |
 | Table 2 (Orthodont, toenail) | `dev/generality/export_data.R`, `dev/generality/mixed_models.py`, `dev/generality/ess_posterior.R`, `dev/generality/table2_paper.py` | `table2_paper.md`; per-fit results in `jmjax/dev/generality/results_orthodont_toenail_ext_parallel*.csv` |
-| Table 3 (information gradient); Table S5; Section S10 | `dev/generality/sim_lmm.R`, `dev/generality/mixed_models.py`, `dev/jcgs_rev_baselines.R`, `dev/generality/stan_rotation.R`, `dev/generality/info_gradient.R` | `jcgs_rev/info_gradient_conv/`; NumPyro fits in `jmjax/dev/generality/results_lmmconv_parallel.csv` |
+| Table 3 (information gradient); Table S6; Section S10 | `dev/generality/sim_lmm.R`, `dev/generality/mixed_models.py`, `dev/jcgs_rev_baselines.R`, `dev/generality/stan_rotation.R`, `dev/generality/info_gradient.R` | `jcgs_rev/info_gradient_conv/`; NumPyro fits in `jmjax/dev/generality/results_lmmconv_parallel.csv` |
 | Section S10, Orthodont/toenail against brms, rstanarm and Stan | `dev/jcgs_rev_baselines.R`, `dev/generality/stan_rotation.R`, `dev/generality/table2_paired.R` | `jcgs_rev/baselines_*`, `jcgs_rev/stan_rotation_*` |
 | Table 4 (real data, rotated against unrotated) | `dev/study_realdata_rotate.R` | `study_realdata_rotate.csv`; `logs/realdata.log` |
 | Table 5 (against JMbayes2, one ESS estimator) | `dev/study_common_ess.R` | `common_ess.csv`, `common_ess_draws/` |
@@ -94,8 +94,9 @@ without an S are in the article, with an S in the supplement.
 | Section S4 (q = 1, runs to convergence) | `dev/study_q1_longrun.R` | `study_q1_longrun.csv`; `logs/q1long.log` |
 | Section S5, Table S1 (stress grid, standard length) | `dev/pilot_rotate_grid.R` with `ROT_GRID=stress` | `pilot_rotate_stress.csv`; `summary_stress_grid.txt` |
 | Table S2 (partial centering and the swept variant) | `dev/jcgs_rev_converge.R` | `converge/tables.md` |
-| Section S6, Table S3 (why α can lose) | `dev/jcgs_rev_converge.R` | `converge/tables.md` |
-| Section S8, Table S4 (calibration, 200 replicates; paired comparison) | `dev/study_calibration.R`, `dev/calibration_paired.R` | `calibration_results.csv`, `calibration_paired.md` |
+| Table S3 (what each variant assumes) | none (analytical); the swept variant's correction is derived in `dev/notes/sweep-reparameterization.md`, Propositions 6–7 and Corollary 2 | - |
+| Section S6, Table S4 (why α can lose) | `dev/jcgs_rev_converge.R` | `converge/tables.md` |
+| Section S8, Table S5 (calibration, 200 replicates; paired comparison) | `dev/study_calibration.R`, `dev/calibration_paired.R` | `calibration_results.csv`, `calibration_paired.md` |
 | Section S8, α bias at N = 300 and 1200 | `dev/study_alpha_bias.R` | `alpha_bias_results.csv`; `logs/alphabias.log` |
 | Section S9 (real data, random intercept only) | `dev/pilot_q1_intercept.R` | `pilot_q1_intercept.csv`; `logs/q1real.log` |
 | Standard-length core and q = 1 grids (ablation arms, referred to in the text) | `dev/pilot_rotate_grid.R` (`ROT_GRID` unset and `q1`) | `pilot_rotate_grid.csv`, `pilot_rotate_q1.csv`; `summary_core_grid.txt`, `summary_q1_grid.txt` |
