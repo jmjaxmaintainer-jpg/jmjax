@@ -10,11 +10,12 @@ Description: Fits shared-parameter joint models of longitudinal and
     a Weibull or spline baseline hazard. Estimation is by maximum likelihood
     with adaptive Gauss-Hermite quadrature, or Bayesian with the No-U-Turn
     sampler, which by default uses an exact rotation of the random effects
-    that removes their location degeneracy with the fixed effects (Guo 2026,
-    <doi:10.5281/zenodo.22961412>). The numerical work runs in 'Python' with
-    'JAX' and 'NumPyro', called through 'reticulate'; R provides the formula
-    interface, design matrices, predictions and summaries. Results are
-    cross-validated against the 'JM' and 'JMbayes2' packages.
+    that removes their location degeneracy with the fixed effects, as
+    described by Guo (2026) <doi:10.5281/zenodo.22961412>. The numerical work
+    runs in 'Python' with 'JAX' and 'NumPyro', called through 'reticulate';
+    R provides the formula interface, design matrices, predictions and
+    summaries. Results have been checked against the 'JM' and 'JMbayes2'
+    packages.
 License: MIT + file LICENSE
 URL: https://github.com/jmjaxmaintainer-jpg/jmjax,
     https://doi.org/10.5281/zenodo.22950083

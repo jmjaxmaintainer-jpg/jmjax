@@ -26,33 +26,40 @@ numerical work runs in 'Python' ('JAX', 'NumPyro') through 'reticulate'.
 * win-builder's Windows machine turned out to have a Python with 'JAX'
   and 'NumPyro', so `jmjax_available()` is TRUE there and guarded examples
   run. Every example that fits a model is therefore inside `\donttest{}`;
-  outside it only argument-free calls remain.
+  outside it remain only calls that fit nothing (each well under a second).
 
 ## Notes
 
 * "New submission".
 * "Possibly misspelled words in DESCRIPTION: Guo": the author's surname, in
-  the citation of the method (Guo 2026, <doi:10.5281/zenodo.22961412>).
+  the citation of the method, Guo (2026) <doi:10.5281/zenodo.22961412>.
 
 ## Test environments
 
-<!-- fill in from the runs -->
 * local: macOS 26.7.3 (aarch64), R 4.6.1, `R CMD check --as-cran` with no
   Python backend: 0 errors, 0 warnings, 3 notes (new submission; pandoc,
   HTML Tidy and V8 not installed locally). Tests: 125 passed, 158 skipped
   (backend), 1.4 s; examples under 0.1 s each; tarball 661 kB. With the
-  backend present, every example also runs (`--run-donttest`) and the
-  backend tests pass (`NOT_CRAN=true`).
-* win-builder: R-devel, R-release
-* macOS builder (mac.r-project.org/macbuilder): R-release
-* R-hub: linux (R-devel)
-* GitHub Actions: R CMD check --as-cran without Python (ubuntu R-devel and
-  R-release, macOS, Windows); jmjax_setup() from scratch with Python 3.9,
-  3.12 and the default choice on ubuntu, macOS and Windows
+  backend present, every example also runs, including `--run-donttest`
+  (88 s in all), and the full backend test suite passes (`NOT_CRAN=true`:
+  943 tests, 0 failures).
+* win-builder, R-devel (2026-12-21 r91136 ucrt): 0 errors, 0 warnings,
+  1 note (new submission; "Guo" in DESCRIPTION). Its Windows machine has a
+  Python with 'JAX', so the guarded examples ran there; all within limits.
+* win-builder, R-release (4.6.2, ucrt): 0 errors, 0 warnings, 1 note (the
+  same).
+* GitHub Actions, `R CMD check --as-cran` with no Python backend
+  (`NOT_CRAN` unset, `_R_CHECK_LIMIT_CORES_` set): Ubuntu with R-devel and
+  R-release, macOS and Windows with R-release: all pass (PDF manual skipped
+  on the runners; it is checked locally and on win-builder).
+* GitHub Actions, `jmjax_setup()` from a fresh R library and a fresh
+  virtualenv folder, then one maximum-likelihood and one MCMC fit: Ubuntu,
+  macOS and Windows with Python 3.10, 3.12 and the default choice, and macOS
+  with Python 3.9: all pass. Also locally on macOS with Python 3.9 and
+  pip 26.
 
 ## R CMD check results
 
-<!-- fill in -->
-0 errors | 0 warnings | N notes
+0 errors | 0 warnings | 1 note
 
-* This is a new release.
+* This is a new submission.
