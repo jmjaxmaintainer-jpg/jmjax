@@ -36,6 +36,9 @@ backend_available <- function() {
 }
 
 skip_if_no_backend <- function() {
+  # Never on CRAN, even where a Python with jax happens to exist: the backend
+  # tests take minutes, and CRAN's check must finish in about ten.
+  testthat::skip_on_cran()
   testthat::skip_if_not_installed("reticulate")
   state <- backend_available()
   if (!isTRUE(state)) {

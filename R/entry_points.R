@@ -111,6 +111,7 @@
 #'   \code{\link{jmjax-methods}} for \code{coef()}, \code{vcov()},
 #'   \code{confint()} and \code{logLik()}.
 #' @examplesIf jmjax_available() && requireNamespace("JM", quietly = TRUE)
+#' \donttest{
 #' data("pbc2", "pbc2.id", package = "JM")
 #' pbc2$log_bili <- log(pbc2$serBilir)
 #' fit <- jm_mle(log_bili ~ year, survival::Surv(years, status2) ~ drug,
@@ -119,6 +120,7 @@
 #' fit
 #' confint(fit, "alpha")
 #' AIC(fit)
+#' }
 #' @export
 jm_mle <- function(long_formula, surv_formula, data_long, data_surv,
                    id_var, time_var, baseline = c("weibull", "spline"),

@@ -23,3 +23,5 @@
 ^warm\.log$
 ^n8000.*\.log$
 ^CITATION\.cff$
+^cran-comments\.md$
+^CRAN-SUBMISSION$

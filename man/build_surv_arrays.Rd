@@ -25,6 +25,11 @@ subj_ids from build_long_arrays() - reordered internally to guarantee this.}
 (10, matching the prototyping scripts; JM itself defaults GKk=15 for
 non-piecewise methods - keep these aligned if exact parity matters).}
 }
+\value{
+A list of the survival-submodel arrays the backend takes: event
+  times, event indicators, quadrature nodes and weights per subject, and
+  the baseline covariate matrix, all in \code{subj_ids}' order.
+}
 \description{
 Build the survival-side arrays: event times, event indicator, and the
 Gauss-Kronrod time-quadrature grid needed for the cumulative hazard

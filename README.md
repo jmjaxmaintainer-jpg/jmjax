@@ -18,15 +18,22 @@ cumulative value). Results are cross-checked against the `JM` and
 ## Installation
 
 ```r
-# install.packages("remotes")
-remotes::install_github("jmjaxmaintainer-jpg/jmjax")
+install.packages("jmjax")
+# or the development version:
+# remotes::install_github("jmjaxmaintainer-jpg/jmjax")
 
 # Once per machine: creates a dedicated Python environment ("r-jmjax",
 # about 150 MB) with pinned versions of jax, numpyro, numpy and scipy.
 jmjax::jmjax_setup()
 ```
 
-jmjax needs Python 3.9 or later. If you already have an environment with
+jmjax needs Python 3.9-3.12 (the pinned jax 0.4.30 has no packages for
+newer versions). `jmjax_setup()` uses the newest such Python that
+reticulate finds; `jmjax_setup(python = "/path/to/python3.12")` picks one,
+and `reticulate::install_python("3.12")` installs one if you have none.
+Nothing is installed when the package loads: the Python environment is
+created only by `jmjax_setup()`, or after you agree to it at the first fit.
+If you already have an environment with
 the pinned versions (see `DESCRIPTION`), select it with
 `reticulate::use_virtualenv()` or `reticulate::use_condaenv()` before the
 first fit instead. `jmjax_available()` tells you whether the backend can be

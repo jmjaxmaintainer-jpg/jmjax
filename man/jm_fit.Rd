@@ -419,10 +419,12 @@ interface: every option of both approaches is documented here in full.
       the fit warns about (S) breaks both. And the corrected draws are
       exact draws from the unmodified model's posterior only when the
       prior on \code{beta} is flat over the swept directions; under
-      \code{jmjax}'s N(0, 5) prior they differ by a weight of order
-      \code{sigma_b/(sigma_beta^2 sqrt(N))}, negligible at any usual
-      sample size. See \code{vignette("jmjax-reparameterization")},
-      Sections 4.9 and 9.1, for the derivation and the study.
+      \code{jmjax}'s N(0, 5) prior they differ by a weight whose log is
+      of order \code{|beta| sigma_b/(sigma_beta^2 sqrt(N))}, negligible
+      at any usual sample size. The derivation (Propositions 6-7 and
+      Corollary 2) and the study are in the development notes,
+      \code{dev/notes/sweep-reparameterization.md} in the source
+      repository.
 
       \code{orthogonalize_b} sweeps every random-effect column (not
       just the intercept), which also removes a degeneracy between the
@@ -879,7 +881,9 @@ interface: every option of both approaches is documented here in full.
 data("pbc2", "pbc2.id", package = "JM")
 pbc2$log_bili <- log(pbc2$serBilir)
 
+\donttest{
 # Maximum likelihood with a Weibull baseline hazard: a quick first look
+# (about 7 s, most of it JAX compiling the model on first use)
 fit_w <- jm_fit(log_bili ~ year, survival::Surv(years, status2) ~ drug,
                 data_long = pbc2, data_surv = pbc2.id,
                 id_var = "id", time_var = "year",
@@ -888,7 +892,6 @@ fit_w
 confint(fit_w, "alpha")
 AIC(fit_w)
 
-\donttest{
 # Bayesian (NUTS) with a spline baseline hazard and a correlated random
 # intercept and slope
 fit_s <- jm_fit(log_bili ~ year, survival::Surv(years, status2) ~ drug,

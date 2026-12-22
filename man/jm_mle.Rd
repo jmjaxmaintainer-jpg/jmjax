@@ -149,6 +149,7 @@ random intercept, or intercept and slope); for more, use
 }
 \examples{
 \dontshow{if (jmjax_available() && requireNamespace("JM", quietly = TRUE)) withAutoprint(\{ # examplesIf}
+\donttest{
 data("pbc2", "pbc2.id", package = "JM")
 pbc2$log_bili <- log(pbc2$serBilir)
 fit <- jm_mle(log_bili ~ year, survival::Surv(years, status2) ~ drug,
@@ -157,6 +158,7 @@ fit <- jm_mle(log_bili ~ year, survival::Surv(years, status2) ~ drug,
 fit
 confint(fit, "alpha")
 AIC(fit)
+}
 \dontshow{\}) # examplesIf}
 }
 \seealso{

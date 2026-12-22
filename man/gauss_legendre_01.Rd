@@ -11,6 +11,10 @@ gauss_legendre_01(n)
 \arguments{
 \item{n}{Number of quadrature points; must be at least 2.}
 }
+\value{
+A list with numeric vectors \code{nodes} and \code{weights}
+  (length \code{n}) for integrating over [0, 1].
+}
 \description{
 n-point Gauss-Legendre quadrature nodes/weights on [0,1], via the
 Golub-Welsch algorithm (eigendecomposition of the tridiagonal Jacobi

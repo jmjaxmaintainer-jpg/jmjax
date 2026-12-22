@@ -6,8 +6,9 @@
 \usage{
 jmjax_setup(
   recreate = FALSE,
-  num_devices = parallel::detectCores(),
-  enable_x64 = TRUE
+  num_devices = .jmjax_default_devices(),
+  enable_x64 = TRUE,
+  python = NULL
 )
 }
 \arguments{
@@ -22,7 +23,10 @@ only exposes ONE device regardless of how many CPU cores are actually
 available, silently forcing chains to run sequentially even when
 \code{num_chains > 1} is requested (with a
 "not enough devices... chains will be drawn sequentially" warning).
-Defaults to \code{parallel::detectCores()}. MUST be set before the
+Defaults to \code{parallel::detectCores()}, or to 2 when the
+environment variable \code{_R_CHECK_LIMIT_CORES_} is set (as
+\code{R CMD check --as-cran} does), so that package checks use at most
+two cores. MUST be set before the
 Python backend is first imported in a session (either via this
 function or the first \code{jm_fit()} call) - it cannot be changed
 afterward without restarting R, since XLA reads this setting once,
@@ -64,6 +68,11 @@ the first time its backend actually initializes.}
   \code{FALSE} only to trade accuracy for memory. Like
   \code{num_devices}, this MUST be set before the backend is first
   imported in a session.}
+
+\item{python}{Path to the Python interpreter to build the environment
+from. By default the newest Python 3.9-3.12 that reticulate finds
+(\code{reticulate::virtualenv_starter()}); the pinned jax 0.4.30 has no
+packages for other versions.}
 }
 \value{
 \code{TRUE}, invisibly.
@@ -73,4 +82,10 @@ Creates (if needed) a dedicated virtualenv and installs the pinned
 Python dependencies (jax, numpyro, numpy, scipy). Safe to call multiple
 times - subsequent calls are no-ops if the environment already satisfies
 the pinned versions.
+}
+\details{
+Run this once, explicitly: it creates the virtualenv
+  \code{"r-jmjax"} in reticulate's virtualenv folder (by default
+  \code{~/.virtualenvs}) and downloads about 150 MB of Python packages.
+  Nothing is installed when the package is loaded.
 }

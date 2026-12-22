@@ -49,6 +49,10 @@ library(jmjax)
 jmjax_setup()  # creates a managed Python virtualenv with jax/numpyro
 ```
 
+`jmjax_setup()` needs Python 3.9-3.12, the versions the pinned jax 0.4.30
+supports, and uses the newest it finds; `jmjax_setup(python = ...)` picks a
+specific interpreter, and `reticulate::install_python("3.12")` installs one.
+
 If you already have a Python environment with `jax`/`numpyro` installed
 (e.g. a conda environment), point `reticulate` at it instead - `jmjax`
 will use it automatically and skip creating its own:

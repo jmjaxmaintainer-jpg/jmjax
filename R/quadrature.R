@@ -15,6 +15,8 @@
 #' packages use internally for some hazard shapes.
 #'
 #' @param order Number of quadrature nodes.
+#' @return A list with numeric vectors \code{nodes} and \code{weights}
+#'   (length \code{order}) for integrating over [0, 1].
 #' @keywords internal
 gauss_kronrod_nodes <- function(order = 10) {
   if (order == 10) {
@@ -33,6 +35,8 @@ gauss_kronrod_nodes <- function(order = 10) {
 #' matrix) - standard, numerically stable, works for arbitrary n.
 #'
 #' @param n Number of quadrature points; must be at least 2.
+#' @return A list with numeric vectors \code{nodes} and \code{weights}
+#'   (length \code{n}) for integrating over [0, 1].
 #' @keywords internal
 gauss_legendre_01 <- function(n) {
   if (n < 2) stop("n must be >= 2")

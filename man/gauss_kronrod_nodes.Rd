@@ -17,6 +17,10 @@ gauss_kronrod_nodes(order = 10)
 \arguments{
 \item{order}{Number of quadrature nodes.}
 }
+\value{
+A list with numeric vectors \code{nodes} and \code{weights}
+  (length \code{order}) for integrating over [0, 1].
+}
 \description{
 Added to test whether the original 10-node rule's accuracy was a
 contributing factor to alpha bias observed on specific "hard" datasets

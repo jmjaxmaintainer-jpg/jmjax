@@ -1,0 +1,65 @@
+# ==============================================================================
+# jmjax_setup() from scratch, on the three platforms and the ends of the
+# supported Python range (jax 0.4.30: CPython 3.9-3.12).
+#
+# A CRAN user's first contact with jmjax is jmjax_setup(). This job installs
+# jmjax into a fresh R library, has jmjax_setup() build the 'r-jmjax'
+# virtualenv in a fresh folder (no cache, on purpose), and fits one small
+# model by maximum likelihood and one by MCMC. 'auto' leaves the choice of
+# interpreter to jmjax_setup() (reticulate::virtualenv_starter()).
+# ==============================================================================
+on:
+  push:
+  workflow_dispatch:
+
+name: python-setup
+
+jobs:
+  setup:
+    runs-on: ${{ matrix.os }}
+    name: ${{ matrix.os }} (Python ${{ matrix.python }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        python: ['3.9', '3.12', 'auto']
+    env:
+      GITHUB_PAT: ${{ secrets.GITHUB_TOKEN }}
+      RETICULATE_VIRTUALENV_ROOT: ${{ github.workspace }}/.venvs-fresh
+      JMJAX_NUM_DEVICES: 2
+    steps:
+      - uses: actions/checkout@v4
+      - uses: r-lib/actions/setup-r@v2
+        with:
+          r-version: release
+          use-public-rspm: true
+      - uses: actions/setup-python@v5
+        if: matrix.python != 'auto'
+        with:
+          python-version: ${{ matrix.python }}
+      - uses: r-lib/actions/setup-r-dependencies@v2
+        with:
+          extra-packages: any::JM, local::.
+          needs: check
+      - name: jmjax_setup() from scratch, then one MLE and one MCMC fit
+        env:
+          WANT_PY: ${{ matrix.python }}
+        run: |
+          library(jmjax)
+          py <- if (Sys.getenv("WANT_PY") == "auto") NULL else unname(Sys.which("python"))
+          jmjax_setup(python = py)
+          stopifnot(jmjax_available())
+          cfg <- reticulate::py_config()
+          cat("Python used:", cfg$python, cfg$version, "\n")
+          data("pbc2", "pbc2.id", package = "JM")
+          pbc2$log_bili <- log(pbc2$serBilir)
+          f1 <- jm_mle(log_bili ~ year, survival::Surv(years, status2) ~ drug,
+                       data_long = pbc2, data_surv = pbc2.id, id_var = "id", time_var = "year")
+          print(coef(f1))
+          f2 <- jm_bayes(log_bili ~ year, survival::Surv(years, status2) ~ drug,
+                         data_long = pbc2, data_surv = pbc2.id, id_var = "id", time_var = "year",
+                         control = list(num_warmup = 200, num_samples = 200, num_chains = 2))
+          print(summary(f2))
+          # a second call is a no-op on a complete environment
+          jmjax_setup()
+        shell: Rscript {0}

@@ -1,3 +1,38 @@
+# jmjax 0.6.1
+
+First CRAN release. The model code is unchanged from 0.6.0; fits give the
+same draws.
+
+## Installing the Python backend
+
+* `jmjax_setup()` installs the pinned packages with `pip --no-compile`.
+  With Python 3.9 and a current pip (26), installing jax 0.4.30 the default
+  way failed: jax ships one GPU-only module in Python 3.10 syntax, and the
+  report of its byte-compile error crashed pip when run from R.
+* `jmjax_setup()` builds the environment from the newest Python 3.9-3.12
+  that reticulate finds (`reticulate::virtualenv_starter()`), since jax
+  0.4.30 has no packages for other versions; a new argument `python` picks
+  the interpreter. Without a suitable Python it says so and suggests
+  `reticulate::install_python()`.
+* A failed install no longer leaves a half-built environment behind: it is
+  removed, and an environment found without jax or numpyro is completed by
+  the next `jmjax_setup()`.
+* Fitting without a backend in an interactive session now asks before
+  creating the environment (about 150 MB); non-interactive sessions still
+  require `NOT_CRAN=true` or `JMJAX_ALLOW_SETUP=true`. Nothing is installed
+  or downloaded when the package loads.
+
+## CRAN policies
+
+* Under `R CMD check` (`_R_CHECK_LIMIT_CORES_` set), the backend uses two
+  CPU devices by default and stops XLA from spreading a computation over
+  every core.
+* All backend tests skip on CRAN; examples that need the backend are
+  guarded by `jmjax_available()`.
+* A fit no longer records the data shapes it has compiled in `options()`.
+* `VarCorr()` has a runnable example; internal helpers document their
+  return values. Requires reticulate >= 1.29.
+
 # jmjax 0.6.0
 
 ## New features

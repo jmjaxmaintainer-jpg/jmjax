@@ -379,10 +379,12 @@
 #'       the fit warns about (S) breaks both. And the corrected draws are
 #'       exact draws from the unmodified model's posterior only when the
 #'       prior on \code{beta} is flat over the swept directions; under
-#'       \code{jmjax}'s N(0, 5) prior they differ by a weight of order
-#'       \code{sigma_b/(sigma_beta^2 sqrt(N))}, negligible at any usual
-#'       sample size. See \code{vignette("jmjax-reparameterization")},
-#'       Sections 4.9 and 9.1, for the derivation and the study.
+#'       \code{jmjax}'s N(0, 5) prior they differ by a weight whose log is
+#'       of order \code{|beta| sigma_b/(sigma_beta^2 sqrt(N))}, negligible
+#'       at any usual sample size. The derivation (Propositions 6-7 and
+#'       Corollary 2) and the study are in the development notes,
+#'       \code{dev/notes/sweep-reparameterization.md} in the source
+#'       repository.
 #'
 #'       \code{orthogonalize_b} sweeps every random-effect column (not
 #'       just the intercept), which also removes a degeneracy between the
@@ -2642,9 +2644,11 @@ jm_fit <- function(long_formula,
   if (!isFALSE(control$verbose) && !isTRUE(getOption("jmjax.quiet"))) {
     .nsub <- tryCatch(length(unique(data_surv[[id_var]])), error = function(e) NA)
     .key <- paste(method, .nsub, sep = "/")
-    .seen <- getOption("jmjax.compiled_shapes", character(0))
+    # session state lives in the package environment, not in options():
+    # a fit must not change the user's global options
+    .seen <- .jmjax_env$compiled_shapes %||% character(0)
     if (is.finite(.nsub) && .nsub >= 500 && !(.key %in% .seen)) {
-      options(jmjax.compiled_shapes = c(.seen, .key))
+      .jmjax_env$compiled_shapes <- c(.seen, .key)
       message("compiling the ", method, " model for this data shape ",
               "(", .nsub, " subjects) - paid once per size, not on refits.")
     }

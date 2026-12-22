@@ -30,7 +30,10 @@ JMJAX_VENV_NAME <- "r-jmjax"
 #'   available, silently forcing chains to run sequentially even when
 #'   \code{num_chains > 1} is requested (with a
 #'   "not enough devices... chains will be drawn sequentially" warning).
-#'   Defaults to \code{parallel::detectCores()}. MUST be set before the
+#'   Defaults to \code{parallel::detectCores()}, or to 2 when the
+#'   environment variable \code{_R_CHECK_LIMIT_CORES_} is set (as
+#'   \code{R CMD check --as-cran} does), so that package checks use at most
+#'   two cores. MUST be set before the
 #'   Python backend is first imported in a session (either via this
 #'   function or the first \code{jm_fit()} call) - it cannot be changed
 #'   afterward without restarting R, since XLA reads this setting once,
@@ -71,10 +74,18 @@ JMJAX_VENV_NAME <- "r-jmjax"
 #'   \code{FALSE} only to trade accuracy for memory. Like
 #'   \code{num_devices}, this MUST be set before the backend is first
 #'   imported in a session.
+#' @param python Path to the Python interpreter to build the environment
+#'   from. By default the newest Python 3.9-3.12 that reticulate finds
+#'   (\code{reticulate::virtualenv_starter()}); the pinned jax 0.4.30 has no
+#'   packages for other versions.
+#' @details Run this once, explicitly: it creates the virtualenv
+#'   \code{"r-jmjax"} in reticulate's virtualenv folder (by default
+#'   \code{~/.virtualenvs}) and downloads about 150 MB of Python packages.
+#'   Nothing is installed when the package is loaded.
 #' @return \code{TRUE}, invisibly.
 #' @export
-jmjax_setup <- function(recreate = FALSE, num_devices = parallel::detectCores(),
-                        enable_x64 = TRUE) {
+jmjax_setup <- function(recreate = FALSE, num_devices = .jmjax_default_devices(),
+                        enable_x64 = TRUE, python = NULL) {
   if (is.na(num_devices)) num_devices <- 4L  # detectCores() can return NA in restricted environments
   if (is.null(.jmjax_env$backend)) {
     Sys.setenv(JMJAX_NUM_DEVICES = as.integer(num_devices))
@@ -93,22 +104,69 @@ jmjax_setup <- function(recreate = FALSE, num_devices = parallel::detectCores(),
   }
 
   if (!reticulate::virtualenv_exists(JMJAX_VENV_NAME)) {
-    message("jmjax: creating Python virtualenv '", JMJAX_VENV_NAME, "' ...")
-    reticulate::virtualenv_create(
-      envname = JMJAX_VENV_NAME,
-      packages = c(
-        "numpy==1.26.4",
-        "scipy==1.13.0",
-        "jax==0.4.30",
-        "jaxlib==0.4.30",
-        "numpyro==0.15.0",
-        .jmjax_ode_pins
-      )
-    )
+    python <- python %||% .jmjax_find_python()
+    message("jmjax: creating Python virtualenv '", JMJAX_VENV_NAME, "' from ",
+            python, " ...")
+    reticulate::virtualenv_create(envname = JMJAX_VENV_NAME, python = python,
+                                  packages = FALSE)
+    .jmjax_install_pins()
+  } else if (!.python_has_backend_deps(
+               tryCatch(reticulate::virtualenv_python(JMJAX_VENV_NAME),
+                        error = function(e) NULL))) {
+    # On disk but incomplete: an earlier install was interrupted or failed.
+    message("jmjax: the '", JMJAX_VENV_NAME, "' virtualenv exists but lacks ",
+            "jax/numpyro (an earlier install did not finish); installing them.")
+    .jmjax_install_pins()
   }
 
   reticulate::use_virtualenv(JMJAX_VENV_NAME, required = TRUE)
   invisible(TRUE)
+}
+
+# The Python packages and the interpreter versions they support. jax and
+# jaxlib 0.4.30 publish wheels for CPython 3.9-3.12 on macOS, Linux and
+# Windows; numpy 1.26.4 and scipy 1.13.0 cover the same range.
+.jmjax_core_pins <- c("numpy==1.26.4", "scipy==1.13.0", "jax==0.4.30",
+                      "jaxlib==0.4.30", "numpyro==0.15.0")
+.jmjax_python_versions <- ">=3.9,<3.13"
+
+# The newest suitable interpreter reticulate can find, or a clear error.
+.jmjax_find_python <- function() {
+  py <- tryCatch(reticulate::virtualenv_starter(version = .jmjax_python_versions),
+                 error = function(e) NULL)
+  if (is.null(py) || !nzchar(py)) {
+    stop("jmjax: no Python 3.9-3.12 found to build the environment from ",
+         "(the pinned jax 0.4.30 has no packages for other versions). ",
+         "Install one, e.g. with reticulate::install_python(\"3.12\"), ",
+         "or pass its path: jmjax_setup(python = \"/path/to/python3.12\").",
+         call. = FALSE)
+  }
+  py
+}
+
+# Install the pinned packages into the jmjax virtualenv. --no-compile: pip
+# byte-compiles every installed file by default, and jax 0.4.30 ships one
+# GPU-only module written in Python 3.10 syntax; under Python 3.9 with a
+# recent pip the compile error's own report crashes pip (seen with pip 26 run
+# from R). Python compiles what it imports on first use anyway. If the
+# install fails, the half-built environment is removed so the next call
+# starts clean instead of binding to it.
+.jmjax_install_pins <- function() {
+  ok <- tryCatch({
+    # a current pip first: the interpreter's bundled one can be years old
+    reticulate::virtualenv_install(JMJAX_VENV_NAME, "pip", ignore_installed = FALSE,
+                                   pip_options = "--upgrade")
+    reticulate::virtualenv_install(JMJAX_VENV_NAME, c(.jmjax_core_pins, .jmjax_ode_pins),
+                                   ignore_installed = FALSE,
+                                   pip_options = "--no-compile")
+    TRUE
+  }, error = function(e) {
+    try(reticulate::virtualenv_remove(JMJAX_VENV_NAME, confirm = FALSE), silent = TRUE)
+    stop("jmjax: installing the Python packages failed, and the incomplete '",
+         JMJAX_VENV_NAME, "' environment was removed. Original error:\n  ",
+         conditionMessage(e), call. = FALSE)
+  })
+  invisible(ok)
 }
 
 #' Is the Python backend available?
@@ -130,7 +188,19 @@ jmjax_available <- function() {
         reticulate::py_module_available("numpyro"),
       error = function(e) FALSE)))
   }
-  .python_has_backend_deps(tryCatch(reticulate::py_exe(), error = function(e) NULL))
+  .python_has_backend_deps(.jmjax_probe_python())
+}
+
+# The interpreter reticulate would use, found WITHOUT starting Python and
+# without letting reticulate (>= 1.41) provision an ephemeral 'uv'
+# environment for the probe: that would download 'uv' and a Python, which a
+# check for availability (run by every example on CRAN) must never do.
+.jmjax_probe_python <- function() {
+  old <- Sys.getenv("RETICULATE_USE_MANAGED_VENV", unset = NA)
+  Sys.setenv(RETICULATE_USE_MANAGED_VENV = "no")
+  on.exit(if (is.na(old)) Sys.unsetenv("RETICULATE_USE_MANAGED_VENV")
+          else Sys.setenv(RETICULATE_USE_MANAGED_VENV = old), add = TRUE)
+  tryCatch(reticulate::py_exe(), error = function(e) NULL)
 }
 
 .onLoad <- function(libname, pkgname) {
@@ -141,6 +211,30 @@ jmjax_available <- function() {
   if (reticulate::virtualenv_exists(JMJAX_VENV_NAME)) {
     reticulate::use_virtualenv(JMJAX_VENV_NAME, required = FALSE)
   }
+}
+
+# CPU devices to expose by default: every core, except under a package check
+# that asks for at most two (R CMD check --as-cran sets _R_CHECK_LIMIT_CORES_;
+# CRAN's policy allows examples, tests and vignettes at most 2 cores).
+.jmjax_check_limited <- function() {
+  v <- tolower(Sys.getenv("_R_CHECK_LIMIT_CORES_"))
+  nzchar(v) && v != "false"
+}
+.jmjax_default_devices <- function() {
+  if (.jmjax_check_limited()) return(2L)
+  n <- parallel::detectCores()
+  if (is.na(n)) 4L else as.integer(n)
+}
+# Under the same limit, also stop XLA's CPU runtime from spreading one
+# computation over every core (it would otherwise use all of them, whatever
+# the device count). Only when the user has not set the flag themselves.
+.jmjax_limit_threads <- function() {
+  if (!.jmjax_check_limited()) return(invisible(FALSE))
+  fl <- Sys.getenv("XLA_FLAGS")
+  if (!grepl("xla_cpu_multi_thread_eigen", fl, fixed = TRUE)) {
+    Sys.setenv(XLA_FLAGS = trimws(paste(fl, "--xla_cpu_multi_thread_eigen=false")))
+  }
+  invisible(TRUE)
 }
 
 # May this session build a Python environment on its own?
@@ -211,10 +305,9 @@ jmjax_available <- function() {
     # before that happens for parallel MCMC chains to work (see
     # jmjax_setup()'s docs for why this can't be changed afterward).
     if (Sys.getenv("JMJAX_NUM_DEVICES") == "") {
-      .default_num_devices <- parallel::detectCores()
-      if (is.na(.default_num_devices)) .default_num_devices <- 4L
-      Sys.setenv(JMJAX_NUM_DEVICES = as.integer(.default_num_devices))
+      Sys.setenv(JMJAX_NUM_DEVICES = .jmjax_default_devices())
     }
+    .jmjax_limit_threads()
 
     # Same lifecycle for precision. The Python side defaults to float64 on
     # its own if this is unset, so setting it here changes nothing about
@@ -230,7 +323,7 @@ jmjax_available <- function() {
       # py_exe() reports the interpreter reticulate WOULD use - honouring
       # RETICULATE_PYTHON and any use_*() call made earlier in this session -
       # without starting it.
-      candidate <- tryCatch(reticulate::py_exe(), error = function(e) NULL)
+      candidate <- .jmjax_probe_python()
       if (!.python_has_backend_deps(candidate)) {
         # Creating a virtualenv downloads ~150MB. That is fine when a person
         # asked for a fit and is watching; it is a policy violation and an
@@ -254,12 +347,22 @@ jmjax_available <- function() {
                "to permit automatic creation here.", call. = FALSE)
         }
         if (!reticulate::virtualenv_exists(JMJAX_VENV_NAME)) {
-          message("jmjax: no Python environment with jax/numpyro found - ",
-                  "running jmjax_setup() to create '", JMJAX_VENV_NAME, "'. ",
-                  "If you already have jax/numpyro installed in an existing ",
-                  "conda/virtualenv, run reticulate::use_condaenv() or ",
-                  "reticulate::use_virtualenv() to select it BEFORE the first ",
-                  "jm_fit() call to skip this step next time.")
+          # Installing needs the user's say-so (CRAN policy, and courtesy:
+          # ~150 MB into ~/.virtualenvs). In an interactive session, ask;
+          # otherwise NOT_CRAN or JMJAX_ALLOW_SETUP already said yes.
+          if (interactive() && !isTRUE(utils::askYesNo(paste0(
+                "jmjax needs a Python environment with jax and numpyro, and none ",
+                "was found. Create the virtualenv '", JMJAX_VENV_NAME, "' now ",
+                "(about 150 MB download; same as running jmjax::jmjax_setup())?")))) {
+            stop("jmjax: no Python backend. Run jmjax::jmjax_setup() when ",
+                 "ready, or select an existing jax/numpyro environment with ",
+                 "reticulate::use_virtualenv() / use_condaenv() before fitting.",
+                 call. = FALSE)
+          }
+          message("jmjax: creating '", JMJAX_VENV_NAME, "'. If you already have ",
+                  "jax/numpyro in another environment, select it with ",
+                  "reticulate::use_virtualenv() or use_condaenv() before the ",
+                  "first fit instead.")
           jmjax_setup()
         } else if (!.python_has_backend_deps(
                      tryCatch(reticulate::virtualenv_python(JMJAX_VENV_NAME),
@@ -270,8 +373,8 @@ jmjax_available <- function() {
           # it would bind to the broken env and fail at import.
           message("jmjax: the '", JMJAX_VENV_NAME, "' virtualenv exists but ",
                   "does not have jax/numpyro - a previous install did not ",
-                  "finish. Rebuilding it.")
-          jmjax_setup(recreate = TRUE)
+                  "finish. Completing it.")
+          jmjax_setup()
         } else {
           reticulate::use_virtualenv(JMJAX_VENV_NAME, required = TRUE)
         }

@@ -127,6 +127,9 @@ build_random_long_array <- function(random_formula, data_long, id_var, subj_ids,
 #' @param gk_order Number of Gauss-Kronrod nodes for the time quadrature
 #'   (10, matching the prototyping scripts; JM itself defaults GKk=15 for
 #'   non-piecewise methods - keep these aligned if exact parity matters).
+#' @return A list of the survival-submodel arrays the backend takes: event
+#'   times, event indicators, quadrature nodes and weights per subject, and
+#'   the baseline covariate matrix, all in \code{subj_ids}' order.
 #' @keywords internal
 build_surv_arrays <- function(surv_formula, data_surv, subj_ids, id_var, gk_order = 10) {
   data_surv <- data_surv[match(subj_ids, data_surv[[id_var]]), , drop = FALSE]

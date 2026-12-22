@@ -1,0 +1,57 @@
+# ==============================================================================
+# R CMD check --as-cran the way CRAN runs it: NOT_CRAN unset, cores limited,
+# and no Python environment with jax. Every example, test and vignette chunk
+# that needs the backend must skip cleanly; the check must pass with no
+# errors or warnings. Runs on every push, so a CRAN failure shows up here
+# before CRAN's email does.
+# ==============================================================================
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+  schedule:
+    - cron: '17 6 * * 1'   # weekly, to catch upstream changes (R-devel, reticulate)
+
+name: check-no-python
+
+jobs:
+  check:
+    runs-on: ${{ matrix.config.os }}
+    name: ${{ matrix.config.os }} (R ${{ matrix.config.r }}, no Python backend)
+    strategy:
+      fail-fast: false
+      matrix:
+        config:
+          - {os: ubuntu-latest,  r: 'devel'}
+          - {os: ubuntu-latest,  r: 'release'}
+          - {os: macos-latest,   r: 'release'}
+          - {os: windows-latest, r: 'release'}
+    env:
+      GITHUB_PAT: ${{ secrets.GITHUB_TOKEN }}
+      NOT_CRAN: false
+      _R_CHECK_LIMIT_CORES_: TRUE
+      # an empty, fresh virtualenv root: no 'r-jmjax' to find
+      RETICULATE_VIRTUALENV_ROOT: ${{ github.workspace }}/.venvs-none
+    steps:
+      - uses: actions/checkout@v4
+      - uses: r-lib/actions/setup-r@v2
+        with:
+          r-version: ${{ matrix.config.r }}
+          use-public-rspm: true
+      - uses: r-lib/actions/setup-r-dependencies@v2
+        with:
+          extra-packages: any::rcmdcheck
+          needs: check
+      - uses: r-lib/actions/check-r-package@v2
+        with:
+          args: 'c("--as-cran")'
+          error-on: '"warning"'
+          check-dir: '"check"'
+      - name: Check time and tarball size
+        if: always()
+        run: |
+          tb <- list.files("check", pattern = "[.]tar[.]gz$", full.names = TRUE)
+          if (length(tb)) cat("tarball:", basename(tb), round(file.size(tb) / 1e6, 2), "MB\n")
+          log <- list.files("check", pattern = "00check[.]log$", recursive = TRUE, full.names = TRUE)
+          if (length(log)) cat(grep("NOTE|WARNING|ERROR|Status|elapsed|\\[[0-9]+s", readLines(log), value = TRUE), sep = "\n")
+        shell: Rscript {0}

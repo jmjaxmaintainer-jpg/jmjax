@@ -32,10 +32,15 @@ for \code{jm_mle()} fits, the maximum-likelihood estimates. Use
 or \code{rho_i_j} (three or more, 0-based, \code{i < j}).
 }
 \examples{
-\dontrun{
-fit <- jm_bayes(y ~ time + I(time^2), Surv(time, event) ~ 1,
-                data_long, data_surv, id_var = "id", time_var = "time",
-                random_formula = ~ time + I(time^2))
+\dontshow{if (jmjax_available() && requireNamespace("JM", quietly = TRUE)) withAutoprint(\{ # examplesIf}
+data("pbc2", "pbc2.id", package = "JM")
+pbc2$log_bili <- log(pbc2$serBilir)
+\donttest{
+fit <- jm_mle(log_bili ~ year, survival::Surv(years, status2) ~ drug,
+              data_long = pbc2, data_surv = pbc2.id,
+              id_var = "id", time_var = "year",
+              random_effects = "intercept_slope", random_formula = ~ year)
 VarCorr(fit)
 }
+\dontshow{\}) # examplesIf}
 }
