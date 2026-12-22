@@ -23,6 +23,16 @@ numerical work runs in 'Python' ('JAX', 'NumPyro') through 'reticulate'.
   R-side code only.
 * When `_R_CHECK_LIMIT_CORES_` is set, the backend uses at most two CPU
   devices and limits XLA's threading.
+* win-builder's Windows machine turned out to have a Python with 'JAX'
+  and 'NumPyro', so `jmjax_available()` is TRUE there and guarded examples
+  run. Every example that fits a model is therefore inside `\donttest{}`;
+  outside it only argument-free calls remain.
+
+## Notes
+
+* "New submission".
+* "Possibly misspelled words in DESCRIPTION: Guo": the author's surname, in
+  the citation of the method (Guo 2026, <doi:10.5281/zenodo.22961412>).
 
 ## Test environments
 

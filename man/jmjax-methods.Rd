@@ -60,6 +60,7 @@ The estimates and standard errors these return are the same numbers
 }
 \examples{
 \dontshow{if (jmjax_available() && requireNamespace("JM", quietly = TRUE)) withAutoprint(\{ # examplesIf}
+\donttest{
 data("pbc2", "pbc2.id", package = "JM")
 pbc2$log_bili <- log(pbc2$serBilir)
 fit <- jm_mle(log_bili ~ year, survival::Surv(years, status2) ~ drug,
@@ -70,5 +71,6 @@ sqrt(diag(vcov(fit)))     # the standard errors in summary(fit)
 confint(fit, level = 0.9)
 logLik(fit); AIC(fit); BIC(fit)
 nobs(fit)                 # subjects, not measurements
+}
 \dontshow{\}) # examplesIf}
 }

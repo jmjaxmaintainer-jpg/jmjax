@@ -104,6 +104,7 @@
 #'   `confint()`: two-column matrix, one row per parameter. `logLik()`: an
 #'   object of class `"logLik"`. `nobs()`: an integer.
 #' @examplesIf jmjax_available() && requireNamespace("JM", quietly = TRUE)
+#' \donttest{
 #' data("pbc2", "pbc2.id", package = "JM")
 #' pbc2$log_bili <- log(pbc2$serBilir)
 #' fit <- jm_mle(log_bili ~ year, survival::Surv(years, status2) ~ drug,
@@ -114,6 +115,7 @@
 #' confint(fit, level = 0.9)
 #' logLik(fit); AIC(fit); BIC(fit)
 #' nobs(fit)                 # subjects, not measurements
+#' }
 #' @name jmjax-methods
 #' @importFrom stats coef vcov confint logLik nobs setNames
 NULL
