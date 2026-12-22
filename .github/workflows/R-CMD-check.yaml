@@ -53,7 +53,7 @@ jobs:
       JMJAX_SKIP_SLOW_TESTS: ${{ github.event_name == 'pull_request' }}
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - uses: r-lib/actions/setup-r@v2
         with:
@@ -62,7 +62,7 @@ jobs:
 
       # jax 0.4.30 publishes wheels for CPython 3.9-3.12; 3.11 is the safe
       # middle. Pinning the minor version keeps the cache key meaningful.
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: '3.11'
 
